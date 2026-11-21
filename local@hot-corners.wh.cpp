@@ -2,7 +2,7 @@
 // @id              hot-corners
 // @name            Hot corners
 // @description     macOS-style hot corners: rest the pointer in a screen corner to open Task View, Start, notifications or the desktop
-// @version         1.0
+// @version         1.1
 // @author          local
 // @include         windhawk.exe
 // @compilerOptions -luser32 -lshell32
@@ -208,7 +208,6 @@ static void CALLBACK DwellTimer(HWND, UINT, UINT_PTR, DWORD) {
     }
     g_fired = true;
     Action a = g_actions[g_corner];
-    Wh_Log(L"Corner %d fired, action %d", g_corner, (int)a);
     Run(a);
 }
 

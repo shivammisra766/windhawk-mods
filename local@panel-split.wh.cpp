@@ -2,13 +2,21 @@
 // @id              panel-split
 // @name            Panel split
 // @description     Lets the top bar open the native notifications or calendar on their own, hides toasts for the bar's island, and hides a cold first panel open
-// @version         1.15
+// @version         1.16
 // @author          local
 // @include         ShellExperienceHost.exe
 // @include         ShellHost.exe
 // @architecture    x86-64
 // @compilerOptions -lole32 -loleaut32 -lruntimeobject -lshcore -lwindowsapp -luser32 -lgdi32
 // ==/WindhawkMod==
+
+// ==WindhawkModSettings==
+/*
+- log: false
+  $name: Diagnostic log
+  $description: Write what the mod does to the Windhawk log. The state is always readable as the panel window's PanelSplitState property.
+*/
+// ==/WindhawkModSettings==
 
 // Both are parts of one native panel. The top bar sends a mode just before opening it,
 // and this collapses the other part. Windows re-clips the panel to what is left.
@@ -30,6 +38,7 @@
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <vector>
 
@@ -47,6 +56,11 @@ constexpr WPARAM kOpened = 12;  // From the setup thread: the panel was uncloake
 constexpr WPARAM kClosed = 13;  // Cloaked (closed). Window.VisibilityChanged stopped firing for it.
 
 UINT g_message = 0;
+std::atomic<bool> g_log{false};  // Quiet unless the setting asks for it.
+#define SPLIT_LOG(...) \
+    do {                \
+        if (g_log) Wh_Log(__VA_ARGS__); \
+    } while (0)
 HANDLE g_setupThread = nullptr;
 HANDLE g_stopEvent = nullptr;
 std::atomic<WPARAM> g_mode{kModeBoth};
@@ -70,7 +84,10 @@ constexpr float kPanelGap = 8.0f;
 constexpr float kPanelEdge = 8.0f;
 constexpr float kPanelDrop = 10.0f;
 constexpr DWORD kPanelAnchorMs = 1500;
-constexpr DWORD kPanelDropMs = 140;  // The bar's drop; the lift only belongs to its start.
+// The bar's drop runs 260 ms (the shared open curve) from when the panel takes focus, a little after
+// the show. While it can still be running, a move by the host or a new clip keeps the drop where it
+// has got to instead of lifting the panel again.
+constexpr DWORD kPanelOpeningMs = 400;
 
 bool IsQuickSettings(HWND hwnd) {
     wchar_t cls[64] = {};
@@ -87,7 +104,9 @@ DWORD g_quickShowTick = 0;  // When Quick Settings last opened.
 // a list filling in) used to lift the panel again for good. And the top never goes above the work
 // area, under the bar: the lift is taller than the gap, and Quick Settings sizes its content and
 // clip to the room it has, which is the likely cause of its cut-off tiles.
-bool QuickSettingsPosition(HWND hwnd, const RECT& box, int* x, int* y) {
+// keepFrom: the clip the window is placed by now. Given during an opening, the lift is what is left
+// of the bar's drop (measured from the window), not a fresh full lift that would jump it back up.
+bool QuickSettingsPosition(HWND hwnd, const RECT& box, int* x, int* y, const RECT* keepFrom = nullptr) {
     HWND bar = FindWindowW(L"WindhawkTopBar", nullptr);
     if (!bar || !IsWindowVisible(bar)) {
         return false;
@@ -97,8 +116,16 @@ bool QuickSettingsPosition(HWND hwnd, const RECT& box, int* x, int* y) {
     const float s = GetDpiForWindow(bar) / 96.0f;
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY), &mi);
-    const bool opening = GetTickCount() - g_quickShowTick < kPanelDropMs;
-    *y = barRect.bottom + (int)(kPanelGap * s + 0.5f) - box.top - (opening ? (int)(kPanelDrop * s) : 0);
+    const bool opening = GetTickCount() - g_quickShowTick < kPanelOpeningMs;
+    const int contentTop = barRect.bottom + (int)(kPanelGap * s + 0.5f);  // Where its clip's top ends up.
+    const int fullLift = (int)lroundf(kPanelDrop * s);
+    int lift = opening ? fullLift : 0;
+    RECT now;
+    if (opening && keepFrom && GetWindowRect(hwnd, &now)) {
+        lift = contentTop - (now.top + keepFrom->top);
+        lift = lift < 0 ? 0 : lift > fullLift ? fullLift : lift;
+    }
+    *y = contentTop - lift - box.top;
     if (*y + box.top < mi.rcWork.top) *y = mi.rcWork.top - box.top;
     const DWORD tick = (DWORD)(UINT_PTR)GetPropW(bar, L"TopBarAnchorTick");
     if (GetTickCount() - tick < kPanelAnchorMs) {
@@ -178,13 +205,14 @@ BOOL WINAPI SetWindowPos_Hook(HWND hwnd, HWND after, int x, int y, int cx, int c
         return g_originalSetWindowPos(hwnd, after, x, y, cx, cy, flags);
     }
     if (!(flags & SWP_NOMOVE) && IsQuickSettings(hwnd)) {
-        if ((flags & SWP_SHOWWINDOW) || !IsWindowVisible(hwnd)) {
+        const bool show = (flags & SWP_SHOWWINDOW) || !IsWindowVisible(hwnd);
+        if (show) {
             g_quickShowTick = GetTickCount();
         }
         RECT box;
         const int kind = GetWindowRgnBox(hwnd, &box);
         if (kind != ERROR && kind != NULLREGION) {
-            QuickSettingsPosition(hwnd, box, &x, &y);
+            QuickSettingsPosition(hwnd, box, &x, &y, show ? nullptr : &box);  // A show starts a fresh drop.
         }
     }
     return g_originalSetWindowPos(hwnd, after, x, y, cx, cy, flags);
@@ -192,6 +220,8 @@ BOOL WINAPI SetWindowPos_Hook(HWND hwnd, HWND after, int x, int y, int cx, int c
 
 using SetWindowRgn_t = decltype(&SetWindowRgn);
 SetWindowRgn_t g_originalSetWindowRgn = nullptr;
+
+void PlaceBarPart(HWND hwnd, const RECT* oldBox);
 
 // The clip arrives just after the show. If its size changed, the position has to follow.
 int WINAPI SetWindowRgn_Hook(HWND hwnd, HRGN region, BOOL redraw) {
@@ -202,15 +232,24 @@ int WINAPI SetWindowRgn_Hook(HWND hwnd, HRGN region, BOOL redraw) {
             return g_originalSetWindowRgn(hwnd, region, redraw);
         }
     }
+    const bool quick = region && IsQuickSettings(hwnd);
+    RECT oldBox;
+    const int oldKind = region ? GetWindowRgnBox(hwnd, &oldBox) : ERROR;
+    const bool hadBox = oldKind != ERROR && oldKind != NULLREGION;
     const int result = g_originalSetWindowRgn(hwnd, region, redraw);
-    if (result && region && IsQuickSettings(hwnd)) {
+    if (result && quick) {
         RECT box, r;
         const int kind = GetWindowRgnBox(hwnd, &box);
         if (kind != ERROR && kind != NULLREGION && GetWindowRect(hwnd, &r)) {
             int x = r.left, y = r.top;
-            if (QuickSettingsPosition(hwnd, box, &x, &y) && (x != r.left || y != r.top)) {
+            if (QuickSettingsPosition(hwnd, box, &x, &y, hadBox ? &oldBox : nullptr) && (x != r.left || y != r.top)) {
                 g_originalSetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
+        }
+    } else if (result && region) {
+        try {
+            PlaceBarPart(hwnd, hadBox ? &oldBox : nullptr);
+        } catch (...) {
         }
     }
     return result;
@@ -273,15 +312,91 @@ bool BarAlive() {
 // native place at the bottom right. The bar's calendar open moves it again before opening.
 std::atomic<DWORD> g_modeTick{0};           // When the bar last sent a part (it may close and reopen).
 thread_local HWND t_hwnd = nullptr;          // This thread's panel window.
+thread_local DWORD t_uncloakTick = 0;        // When this thread's panel was last opened (uncloaked).
 thread_local bool t_isNotifications = false;  // It holds the notification part.
 
 // State readable from outside (the host is sandboxed, so its log doesn't reach a debugger):
 // GetProp(panel, L"PanelSplitState"): 1 attached, 2 holds the notifications, 4 bar found, 8 parked,
-// 16 layout ran, 32 native mode, 64 notifications found, 512 calendar found, 128 shown, 256 closed.
+// 16 layout ran, 32 native mode, 64 notifications found, 512 calendar found, 128 shown, 256 closed,
+// 1024 a bar part placed on its clip (first open of the part), 2048 a close kept for the bar's reopen.
 void SetState(int bits) {
     if (!t_hwnd) return;
     UINT_PTR v = (UINT_PTR)GetPropW(t_hwnd, L"PanelSplitState") | (UINT_PTR)bits;
     SetPropW(t_hwnd, L"PanelSplitState", (HANDLE)v);
+}
+
+// A close the bar makes itself, to reopen the panel with another part (or after a hidden cold first
+// open), keeps its place and part. Each tick covers one close; any other close parks, however soon
+// after the bar sent a part (1.15 kept the panel under the island for 1.5 s after any part, so a
+// quick close left the calendar there for the next Win+N).
+// The same close can be reported twice (cloak event and, on older builds, VisibilityChanged).
+DWORD g_reopenSeen = 0;
+DWORD g_reopenSeenAt = 0;
+bool BarReopening() {
+    if (!t_isNotifications) return false;  // Only the notification panel's close is the bar's to keep.
+    HWND bar = FindWindowW(L"WindhawkTopBar", nullptr);
+    if (!bar) return false;
+    const DWORD tick = (DWORD)(UINT_PTR)GetPropW(bar, L"TopBarPanelReopenTick");
+    const DWORD now = GetTickCount();
+    if (!tick || now - tick > 2500) return false;
+    if (tick == g_reopenSeen) return now - g_reopenSeenAt < 500;  // That close again, not a new one.
+    g_reopenSeen = tick;
+    g_reopenSeenAt = now;
+    return true;
+}
+
+// The notification panel in one of the bar's parts, with a new clip: if it is not hanging from the
+// bar, put it there now, in the same call, before the clip shows. That is a first open of the part
+// since the bar started, when the bar had no clip to place it by beforehand; it used to show at the
+// native place first and then jump under the bar. A panel the bar already holds is left alone.
+void PlaceBarPart(HWND hwnd, const RECT* oldBox) {
+    const WPARAM mode = g_mode;
+    if ((mode != kModeCalendar && mode != kModeNotifications) || hwnd != t_hwnd || !t_isNotifications) return;
+    HWND bar = FindWindowW(L"WindhawkTopBar", nullptr);
+    if (!bar || !IsWindowVisible(bar) || IsHungAppWindow(bar)) return;
+    RECT box, r, barRect;
+    const int kind = GetWindowRgnBox(hwnd, &box);
+    if (kind == ERROR || kind == NULLREGION || !GetWindowRect(hwnd, &r) || !GetWindowRect(bar, &barRect)) return;
+    const float s = GetDpiForWindow(bar) / 96.0f;
+    const int contentTop = barRect.bottom + (int)(kPanelGap * s + 0.5f);
+    const int fullLift = (int)lroundf(kPanelDrop * s);
+    const int slack = (int)(2.0f * s + 0.5f);
+    const int top = r.top + box.top;
+    if (top >= contentTop - fullLift - slack && top <= contentTop + slack) return;  // The bar has it.
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY), &mi);
+    // A fresh first placement (still at the native place where it was parked, opening right now)
+    // starts lifted, for the bar's drop to come. Any other new clip (an agenda or a list filling in
+    // after the bar's follow has stopped) keeps the lift the window has against its old clip, so a
+    // panel in place stays in place and one mid-drop stays mid-drop.
+    const DWORD nowTick = GetTickCount();
+    const int nativeSlack = (int)(4.0f * s + 0.5f);
+    const bool atNative = abs(r.right - mi.rcWork.right) <= nativeSlack && abs(r.bottom - mi.rcWork.bottom) <= nativeSlack;
+    const bool fresh = nowTick - t_uncloakTick < 150 || nowTick - g_modeTick < 1000;
+    int lift = 0;
+    if (atNative && fresh) {
+        lift = fullLift;
+    } else if (oldBox) {
+        lift = contentTop - (r.top + oldBox->top);
+        lift = lift < 0 ? 0 : lift > fullLift ? fullLift : lift;
+    }
+    const int y = contentTop - lift - box.top;
+    int x = r.left;
+    const DWORD tick = (DWORD)(UINT_PTR)GetPropW(bar, L"TopBarAnchorTick");
+    if (GetTickCount() - tick < kPanelAnchorMs) {
+        const int right = (int)(INT_PTR)GetPropW(bar, L"TopBarPanelRight");
+        if (mode == kModeCalendar) {
+            x = (int)(INT_PTR)GetPropW(bar, L"TopBarAnchorX") - (box.left + box.right) / 2;  // Under the island.
+        } else if (right) {
+            x = right - box.right;  // Ends where the bell's bubble ends.
+        }
+        const int edge = (int)(kPanelEdge * s + 0.5f);
+        if (x + box.right > mi.rcMonitor.right - edge) x = mi.rcMonitor.right - edge - box.right;
+        if (x + box.left < mi.rcMonitor.left + edge) x = mi.rcMonitor.left + edge - box.left;
+    }
+    g_originalSetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetState(1024);
+    SPLIT_LOG(L"Bar part placed at %d,%d (was %d,%d)", x, y, r.left, r.top);
 }
 
 // Runs on the XAML thread that owns the current window.
@@ -289,6 +404,10 @@ void ApplyMode(WPARAM mode, bool forBar = true) {
     auto window = Window::Current();
     if (!window) {
         return;
+    }
+    if ((mode == kModeCalendar || mode == kModeNotifications) && !BarAlive()) {
+        mode = kModeBoth;  // The bar died between its close and its reopen: Windows' own layout.
+        g_mode = kModeBoth;
     }
     if (mode == kModeBoth && forBar && BarAlive()) {
         mode = kModeNative;
@@ -348,7 +467,7 @@ void ParkNative() {
     if (x != r.left || y != r.top) {
         g_originalSetWindowPos(t_hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         SetState(8);
-        Wh_Log(L"Notification panel parked at %d,%d (was %d,%d)", x, y, r.left, r.top);
+        SPLIT_LOG(L"Notification panel parked at %d,%d (was %d,%d)", x, y, r.left, r.top);
     }
 }
 
@@ -373,7 +492,7 @@ void Attach(HWND hwnd) {
                     // Activation can't be used for this, since it also changes while open.
                     g_mode = kModeBoth;
                     // Not during the bar's own close-and-reopen of a part it just asked for.
-                    if (GetTickCount() - g_modeTick > 1500) ParkNative();
+                    if (!BarReopening()) ParkNative();
                 }
                 ApplyMode(g_mode);
             } catch (...) {
@@ -407,14 +526,17 @@ void Detach() {
 void OnCloak(bool closed) {
     SetState(closed ? 256 : 128);
     if (closed) {
-        if (GetTickCount() - g_modeTick > 1500) {
+        if (BarReopening()) {
+            SetState(2048);
+        } else {
             g_mode = kModeBoth;
             ApplyMode(g_mode);
             ParkNative();
         }
         return;
     }
-    ApplyMode(g_mode);
+    t_uncloakTick = GetTickCount();
+    ApplyMode(g_mode);  // A bar part without the bar falls back to both parts here.
 }
 
 LRESULT CALLBACK CallWndProc(int code, WPARAM wParam, LPARAM lParam) {
@@ -520,6 +642,7 @@ DWORD WINAPI SetupThread(void*) {
 }  // namespace
 
 BOOL Wh_ModInit() {
+    g_log = Wh_GetIntSetting(L"log") != 0;
     Wh_SetFunctionHook(reinterpret_cast<void*>(SystemParametersInfoW),
                        reinterpret_cast<void*>(SystemParametersInfoW_Hook),
                        reinterpret_cast<void**>(&g_originalSpi));
@@ -532,6 +655,10 @@ BOOL Wh_ModInit() {
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_setupThread = CreateThread(nullptr, 0, SetupThread, nullptr, 0, nullptr);
     return TRUE;
+}
+
+void Wh_ModSettingsChanged() {
+    g_log = Wh_GetIntSetting(L"log") != 0;
 }
 
 void Wh_ModUninit() {

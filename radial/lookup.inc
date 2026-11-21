@@ -24,7 +24,7 @@ constexpr double kTapMaxMove = 0.03;   // of the pad width, while three touch
 
 static std::atomic<bool> g_lookupQuit{false};
 
-// A short log at D:\lookup\lookup.log (also sent to the Windhawk log).
+// A short log at D:\lookup\lookup.log: one start and one result line per lookup, and errors.
 static void LkLog(const wchar_t* fmt, ...) {
     wchar_t buf[1024];
     va_list ap;
@@ -32,7 +32,6 @@ static void LkLog(const wchar_t* fmt, ...) {
     _vsnwprintf(buf, ARRAYSIZE(buf) - 1, fmt, ap);
     va_end(ap);
     buf[ARRAYSIZE(buf) - 1] = 0;
-    Wh_Log(L"%s", buf);
     SYSTEMTIME t;
     GetLocalTime(&t);
     wchar_t line[1100];
@@ -195,6 +194,17 @@ static std::wstring LkSentenceAround(const std::wstring& p, size_t off,
 // Finding the word: UI Automation
 // ---------------------------------------------------------------------------
 
+// Why the last lookup on this thread found no word: goes on its result line.
+static thread_local wchar_t g_lkWhy[200];
+
+static void LkWhy(const wchar_t* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf(g_lkWhy, ARRAYSIZE(g_lkWhy) - 1, fmt, ap);
+    va_end(ap);
+    g_lkWhy[ARRAYSIZE(g_lkWhy) - 1] = 0;
+}
+
 struct LkHit {
     std::wstring word, context;
     RECT rect{};
@@ -313,7 +323,7 @@ static bool LkUiaWordAt(POINT pt, LkHit& hit) {
         BSTR cb = nullptr;
         std::wstring cls;
         if (el && SUCCEEDED(el->get_CurrentClassName(&cb))) cls = LkBstr(cb);
-        LkLog(L"UIA: no text pattern (pid %d, class '%s')", pid, cls.c_str());
+        LkWhy(L"UIA: no text pattern (pid %d, class '%s')", pid, cls.c_str());
         return false;
     }
 
@@ -354,7 +364,7 @@ static bool LkUiaWordAt(POINT pt, LkHit& hit) {
     // RangeFromPoint returns the nearest text even far from the pointer.
     if (FAILED(r->GetBoundingRectangles(&sa)) ||
         !LkRectsContain(sa, pt, 3, &rc)) {
-        LkLog(L"UIA: nearest text '%s' is not under the pointer", t.substr(0, 40).c_str());
+        LkWhy(L"UIA: nearest text '%s' is not under the pointer", t.substr(0, 40).c_str());
         return false;
     }
     hit.word = t;
@@ -465,7 +475,7 @@ static bool LkOcrWordAt(POINT pt, LkHit& hit) {
             hit = en;
             ok = true;
         } else {
-            LkLog(L"OCR: %d words read around the pointer, none under it%s", nEn,
+            LkWhy(L"OCR: %d words read around the pointer, none under it%s", nEn,
                   nEn < 0 ? L" (no English OCR engine)" : L"");
         }
     } catch (...) {
@@ -1092,10 +1102,7 @@ static void LkRunAi(const LkJob& job) {
     } else {
         m->a = L"The local model didn't answer.";
     }
-    LkLog(L"model (%s): %s; note %u, meaning %u, translation %u chars",
-          job.mode == LkMode::Word ? L"word" : job.mode == LkMode::Native ? L"hindi" : L"phrase",
-          m->ok ? L"answered" : L"no answer", (unsigned)ans.note.size(),
-          (unsigned)ans.meaning.size(), (unsigned)ans.translation.size());
+    if (!m->ok) LkLog(L"lookup %u: the local model didn't answer", job.gen);
     LkPost(m);
 }
 
@@ -1115,28 +1122,32 @@ static void LkRunLookup(const LkJob& job) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     LkHit hit;
     bool ok = false;
+    const wchar_t* via = L"UIA";
+    g_lkWhy[0] = 0;
     try {
         ok = LkUiaWordAt(job.pt, hit);
     } catch (...) {
         ok = false;
     }
-    if (ok) {
-        LkLog(L"UIA word '%s'", hit.word.c_str());
-    } else if (LkCurrent(job.gen)) {
+    if (!ok && LkCurrent(job.gen)) {
+        std::wstring uiaWhy = g_lkWhy;
         hit = {};
+        via = L"OCR";
         ok = LkOcrWordAt(job.pt, hit);
-        if (ok) LkLog(L"OCR word '%s'", hit.word.c_str());
+        if (!ok && !uiaWhy.empty()) {
+            std::wstring both = uiaWhy + (g_lkWhy[0] ? L"; " : L"") + g_lkWhy;
+            LkWhy(L"%s", both.c_str());
+        }
     }
-    if (!LkCurrent(job.gen)) {
-        LkLog(L"lookup %u superseded", job.gen);
-        return;
-    }
+    if (!LkCurrent(job.gen)) return;  // superseded by a newer tap
     if (!ok || hit.word.empty()) {
-        LkLog(L"no word at %d,%d", job.pt.x, job.pt.y);
+        LkLog(L"lookup %u: no word (%s)", job.gen, g_lkWhy[0] ? g_lkWhy : L"nothing readable");
         LkPost(new LkMsg{job.gen, LkKind::NotFound});
         return;
     }
     if (hit.context.size() > 400) hit.context.resize(400);
+    LkLog(L"lookup %u: '%s' via %s (context %u chars)", job.gen, hit.word.substr(0, 80).c_str(), via,
+          (unsigned)hit.context.size());
 
     const LkMode mode = LkModeFor(hit.word);
     auto* wm = new LkMsg{job.gen, LkKind::Word};
@@ -1154,7 +1165,6 @@ static void LkRunLookup(const LkJob& job) {
     if (mode == LkMode::Word) {
         auto* dm = new LkMsg{job.gen, LkKind::Dict};
         dm->senses = LkDictionary(hit.word);
-        LkLog(L"dictionary: %u senses", (unsigned)dm->senses.size());
         LkPost(dm);
     }
     if (mode == LkMode::Phrase || !LkCurrent(job.gen)) return;
@@ -1169,8 +1179,6 @@ static void LkRunLookup(const LkJob& job) {
             LkHttpUrl(w.thumbUrl, 5000, km->bytes);
         }
     }
-    LkLog(L"wikipedia: %s '%s', thumb %u bytes", km->ok ? L"found" : L"none", km->a.c_str(),
-          (unsigned)km->bytes.size());
     LkPost(km);
 }
 
@@ -1249,8 +1257,32 @@ static void LookupMouseHookCtl(bool on) {
     }
 }
 
-static void LookupClose(const wchar_t* why = L"") {
-    if (g_lookupVisible) LkLog(L"popover closed: %s", why);
+// Popover motion (round 1 shared spec). The content (cards and text) is drawn
+// into g_lkContent once per change; every frame composes the surface and the
+// content at the current height (MOVE spring), scale and opacity (open curve
+// and fade in, close curve out). The frame clock is the switcher's vsync pump
+// and runs only while something moves.
+static std::unique_ptr<gp::Bitmap> g_lkContent;
+static int g_lkW = 0, g_lkX = 0;
+static float g_lkH = 0, g_lkHv = 0, g_lkHt = 0;  // surface height: now, velocity, target
+static float g_lkFrom = 0, g_lkAlpha = 0;         // opacity at open/close start, now
+static ULONGLONG g_lkOpenAt = 0, g_lkCloseAt = 0;
+static bool g_lkShown = false, g_lkClosing = false, g_lkAnim = false, g_lkRunning = false;
+static double g_lkLast = 0;
+
+static void LkHideNow() {
+    g_lkClosing = g_lkAnim = g_lkRunning = false;
+    g_lkShown = false;
+    g_lkAlpha = 0;
+    if (g_popHwnd) {
+        ShowWindow(g_popHwnd, SW_HIDE);
+        RsClickThrough(g_popHwnd, false);
+    }
+    g_lkContent.reset();
+}
+
+static void LookupClose(const wchar_t* why = L"", bool now = false) {
+    (void)why;
     if (g_lookupVisible) {
         g_lookupVisible = false;
         if (g_hookThreadId) PostThreadMessageW(g_hookThreadId, WM_RS_LOOKUP_MHOOK, 0, 0);
@@ -1260,7 +1292,18 @@ static void LookupClose(const wchar_t* why = L"") {
         UnhookWinEvent(g_popFgHook);
         g_popFgHook = nullptr;
     }
-    if (g_popHwnd) ShowWindow(g_popHwnd, SW_HIDE);
+    if (g_lkShown && !now && g_settings.animate && g_lkContent && g_popHwnd) {
+        if (!g_lkClosing) {
+            g_lkClosing = true;
+            g_lkFrom = g_lkAlpha;
+            g_lkCloseAt = RsTickMs();
+            g_lkAnim = true;
+            RsClickThrough(g_popHwnd, true);  // a fading popover takes no clicks
+            RsKick();
+        }
+    } else {
+        LkHideNow();
+    }
     g_pop.thumb.reset();
     g_pop.senses.clear();
 }
@@ -1326,15 +1369,7 @@ static float LkLayout(gp::Graphics& g, bool draw, float W, float H, int level) {
     const float x0 = outer + pad;
     const float cw = W - 2 * x0;
     float y = 14 * s;
-
-    if (draw) {
-        gp::GraphicsPath path;
-        AddRoundRect(path, gp::RectF(0.5f, 0.5f, W - 1, H - 1), 14 * s);
-        gp::SolidBrush bg(kLkSurface);
-        g.FillPath(&bg, &path);
-        gp::Pen pen(kLkHairline, 1);
-        g.DrawPath(&pen, &path);
-    }
+    (void)H;  // the surface itself is drawn per frame by LkCompose
 
     gp::StringFormat fmt(gp::StringFormat::GenericTypographic());
     fmt.SetFormatFlags(fmt.GetFormatFlags() | gp::StringFormatFlagsLineLimit);
@@ -1362,11 +1397,11 @@ static float LkLayout(gp::Graphics& g, bool draw, float W, float H, int level) {
     auto cardBegin = [&](int i) {
         y += 8 * s;
         if (draw && g_lkCardBottom[i] > g_lkCardTop[i]) {
+            // Snapped to device pixels: no half-pixel blurry card edges.
+            float l = std::round(outer), t = std::round(g_lkCardTop[i]);
+            float r = std::round(W - outer), b = std::round(g_lkCardBottom[i]);
             gp::GraphicsPath path;
-            AddRoundRect(path,
-                         gp::RectF(outer, g_lkCardTop[i], W - 2 * outer,
-                                   g_lkCardBottom[i] - g_lkCardTop[i]),
-                         10 * s);
+            AddRoundRect(path, gp::RectF(l, t, r - l, b - t), std::round(10 * s));
             gp::SolidBrush tile(kLkTile);
             g.FillPath(&tile, &path);
         }
@@ -1462,7 +1497,7 @@ static float LkLayout(gp::Graphics& g, bool draw, float W, float H, int level) {
             y += text(g_pop.wikiText, LkFont(g_pop.wikiText, 13 * s, gp::FontStyleRegular),
                       kLkMuted, x0, tw, L.wikiLines);
             if (g_pop.thumb) {
-                gp::RectF r(W - x0 - th, ty, th, th);
+                gp::RectF r(std::round(W - x0 - th), std::round(ty), std::round(th), std::round(th));
                 if (draw) {
                     gp::GraphicsPath path;
                     AddRoundRect(path, r, 8 * s);
@@ -1597,7 +1632,6 @@ static void LkOpenArticle(const std::wstring& url, RECT pop, float scale) {
                    (int)std::lround(x / scale), (int)std::lround(y / scale));
         args[ARRAYSIZE(args) - 1] = 0;
         if ((INT_PTR)ShellExecuteW(nullptr, L"open", edge.c_str(), args, nullptr, SW_SHOWNORMAL) > 32) {
-            LkLog(L"opened in an Edge app window: %s", url.c_str());
             return;
         }
         LkLog(L"Edge app window failed (%u), using the default browser", GetLastError());
@@ -1622,7 +1656,8 @@ static LRESULT CALLBACK LkPopProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_LBUTTONUP: {
             POINT p{(short)LOWORD(lp), (short)HIWORD(lp)};
-            if (PtInRect(&g_pop.wikiHit, p) && !g_pop.wikiUrl.empty()) {
+            if (g_lookupVisible && !g_lkClosing && PtInRect(&g_pop.wikiHit, p) &&
+                !g_pop.wikiUrl.empty()) {
                 std::wstring url = g_pop.wikiUrl;
                 RECT pop{g_popL, g_popT, g_popR, g_popB};
                 float scale = g_pop.scale;
@@ -1651,7 +1686,121 @@ static bool LkEnsureWindow() {
     return g_popHwnd != nullptr;
 }
 
-// Redraws the popover and fits the window to it.
+// The window's DIB, kept while its size fits (it only ever grows).
+static void* g_popBits = nullptr;
+
+static bool LkEnsureDib(int W, int H) {
+    if (g_popDib && g_popW == W && g_popH >= H) return true;
+    LkFreeSurface();
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    HDC screen = GetDC(nullptr);
+    g_popDib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &g_popBits, nullptr, 0);
+    if (g_popDib) {
+        g_popMem = CreateCompatibleDC(screen);
+        g_popOld = SelectObject(g_popMem, g_popDib);
+        g_popW = W;
+        g_popH = H;
+    }
+    ReleaseDC(nullptr, screen);
+    return g_popDib != nullptr;
+}
+
+// Draws one frame: surface at the current height, content clipped to it,
+// scaled 0.97 -> 1 about the edge next to the word, at the current opacity.
+// Returns true while anything still moves.
+static bool LkCompose() {
+    if (!g_popHwnd || !g_lkContent || g_lkW <= 0) return false;
+    LkDpiScope dpi;
+    const float s = g_pop.scale;
+    const bool anim = g_settings.animate;
+    const double now = RsNow();
+    const float dt = g_lkRunning ? (float)std::clamp(now - g_lkLast, 0.0, 0.032) : 0.f;
+    g_lkLast = now;
+
+    bool moving = false;
+    float p;  // openness, for the scale
+    if (g_lkClosing) {
+        float t = anim ? AnimMs(g_lkCloseAt) / kRsCloseMs : 1.f;
+        if (t >= 1.f) {
+            LkHideNow();
+            return false;
+        }
+        p = g_lkFrom * (1.f - RsCloseCurve(t));
+        g_lkAlpha = p;
+        moving = true;
+    } else {
+        float ms = AnimMs(g_lkOpenAt);
+        p = g_lkFrom + (1.f - g_lkFrom) * RsOpenCurve(ms / kRsOpenMs);
+        g_lkAlpha = g_lkFrom + (1.f - g_lkFrom) * RsFadeCurve(ms / kRsFadeInMs);
+        moving = ms < kRsOpenMs;
+    }
+    if (anim) {
+        moving |= RsStep(g_lkH, g_lkHv, g_lkHt, dt, kRsMoveK, kRsMoveC, 0.5f);
+    } else {
+        g_lkH = g_lkHt;
+        g_lkHv = 0;
+    }
+
+    const int W = g_lkW;
+    const int H = std::max(1, (int)std::lround(g_lkH));
+    const int contentH = (int)g_lkContent->GetHeight();
+    if (!LkEnsureDib(W, std::max(H, contentH))) return false;
+
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromRect(&g_pop.anchor, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT& wa = mi.rcWork;
+    const int gap = (int)std::lround(8 * s);
+    int y = g_pop.above ? g_pop.anchor.top - gap - H : g_pop.anchor.bottom + gap;
+    y = std::clamp(y, (int)wa.top + gap, std::max((int)wa.top + gap, (int)wa.bottom - gap - H));
+    const int x = g_lkX;
+    g_popL = x, g_popT = y, g_popR = x + W, g_popB = y + H;
+
+    {
+        gp::Bitmap surf(W, g_popH, W * 4, PixelFormat32bppPARGB, (BYTE*)g_popBits);
+        gp::Graphics g(&surf);
+        g.Clear(gp::Color(0, 0, 0, 0));
+        g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
+        const float sc = 0.97f + 0.03f * Clamp01(p);
+        const bool scaled = sc < 0.9995f;
+        if (scaled) {
+            const float px = W / 2.f, py = g_pop.above ? (float)H : 0.f;
+            g.TranslateTransform(px, py);
+            g.ScaleTransform(sc, sc);
+            g.TranslateTransform(-px, -py);
+        }
+        gp::GraphicsPath path;
+        AddRoundRect(path, gp::RectF(0.5f, 0.5f, W - 1.f, H - 1.f), 14 * s);
+        gp::SolidBrush bg(kLkSurface);
+        g.FillPath(&bg, &path);
+        g.SetClip(&path, gp::CombineModeReplace);
+        // At rest the content is copied 1:1 (crisp); scaled, it is filtered.
+        g.SetInterpolationMode(scaled ? gp::InterpolationModeBilinear
+                                      : gp::InterpolationModeNearestNeighbor);
+        g.SetPixelOffsetMode(gp::PixelOffsetModeHalf);
+        g.DrawImage(g_lkContent.get(), gp::Rect(0, 0, W, contentH), 0, 0, W, contentH,
+                    gp::UnitPixel);
+        g.ResetClip();
+        g.SetPixelOffsetMode(gp::PixelOffsetModeDefault);
+        gp::Pen pen(kLkHairline, 1);
+        g.DrawPath(&pen, &path);
+    }
+    GdiFlush();
+
+    HDC screen = GetDC(nullptr);
+    POINT pos{x, y}, src{0, 0};
+    SIZE size{W, H};
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, (BYTE)std::lround(255 * Clamp01(g_lkAlpha)), AC_SRC_ALPHA};
+    UpdateLayeredWindow(g_popHwnd, screen, &pos, &size, g_popMem, &src, 0, &bf, ULW_ALPHA);
+    ReleaseDC(nullptr, screen);
+    return moving;
+}
+
+// Redraws the popover's content; the height change animates.
 static void LkRender(bool firstShow) {
     if (!LkEnsureWindow()) return;
     LkDpiScope dpi;
@@ -1687,48 +1836,52 @@ static void LkRender(bool firstShow) {
     const int H = std::min((int)std::ceil(h),
                            std::max(maxH, (int)(wa.bottom - wa.top) - 2 * gap));
 
-    LkFreeSurface();
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = W;
-    bi.bmiHeader.biHeight = -H;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    void* bits = nullptr;
-    HDC screen = GetDC(nullptr);
-    g_popDib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!g_popDib) {
-        ReleaseDC(nullptr, screen);
-        return;
-    }
-    g_popMem = CreateCompatibleDC(screen);
-    g_popOld = SelectObject(g_popMem, g_popDib);
-    g_popW = W;
-    g_popH = H;
+    // The content (no surface) at its full height; frames compose it.
+    auto content = std::make_unique<gp::Bitmap>(W, std::max(1, H), PixelFormat32bppPARGB);
+    if (!content || content->GetLastStatus() != gp::Ok) return;
     {
-        gp::Bitmap surf(W, H, W * 4, PixelFormat32bppPARGB, (BYTE*)bits);
-        gp::Graphics g(&surf);
+        gp::Graphics g(content.get());
         g.Clear(gp::Color(0, 0, 0, 0));
         g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(gp::TextRenderingHintAntiAlias);
         g.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic);
         LkLayout(g, true, (float)W, (float)H, level);
     }
-    GdiFlush();
-
+    g_lkContent = std::move(content);
+    g_lkW = W;
     int x = g_pop.anchor.left - (int)std::lround(22 * s);
-    int y = g_pop.above ? g_pop.anchor.top - gap - H : g_pop.anchor.bottom + gap;
-    x = std::clamp(x, (int)wa.left + gap, std::max((int)wa.left + gap, (int)wa.right - gap - W));
-    y = std::clamp(y, (int)wa.top + gap, std::max((int)wa.top + gap, (int)wa.bottom - gap - H));
-    g_popL = x, g_popT = y, g_popR = x + W, g_popB = y + H;
+    g_lkX = std::clamp(x, (int)wa.left + gap, std::max((int)wa.left + gap, (int)wa.right - gap - W));
+    g_lkHt = (float)H;
 
-    POINT pos{x, y}, src{0, 0};
-    SIZE size{W, H};
-    BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(g_popHwnd, screen, &pos, &size, g_popMem, &src, 0, &bf, ULW_ALPHA);
-    ReleaseDC(nullptr, screen);
-    SetWindowPos(g_popHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+    const bool wasShown = g_lkShown;
+    if (firstShow) {
+        // A new word opens at its own size; only later results animate the height.
+        // Reopened while the old one fades out: continue from its opacity.
+        g_lkFrom = wasShown && g_settings.animate ? g_lkAlpha : 0.f;
+        g_lkH = (float)H;
+        g_lkHv = 0;
+        g_lkClosing = false;
+        g_lkOpenAt = RsTickMs();
+        RsClickThrough(g_popHwnd, false);
+    }
+    g_lkRunning = g_lkRunning && g_lkAnim;  // dt is 0 on the first frame after a rest
+    g_lkAnim = true;
+    g_lkAnim = LkCompose();  // drawn before it is shown: no first-frame flash
+    g_lkRunning = g_lkAnim;
+    if (g_lkAnim) RsKick();
+    if (firstShow || !wasShown) {
+        SetWindowPos(g_popHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+        g_lkShown = true;
+    }
+}
+
+// One frame of the popover's motion, from the switcher's frame pump.
+static bool LkAnimFrame() {
+    if (!g_lkAnim) return false;
+    g_lkAnim = LkCompose();
+    g_lkRunning = g_lkAnim;
+    return g_lkAnim;
 }
 
 static std::unique_ptr<gp::Bitmap> LkDecodeThumb(const std::string& bytes, int px) {
@@ -1781,8 +1934,6 @@ static void OnLookupResult(LkMsg* m) {
             g_pop.mode = m->mode;
             if (g_pop.mode == LkMode::Phrase) g_pop.wiki = LkState::None;  // not looked up
             LkRender(true);
-            LkLog(L"popover shown for '%s' (context %u chars)", g_pop.word.c_str(),
-                  (unsigned)g_pop.context.size());
             g_popShownAt = GetTickCount64();
             if (!g_lookupVisible) {
                 g_lookupVisible = true;
@@ -1882,7 +2033,7 @@ static void LookupTapFrame(int fingers, double x, double y) {
 
 static void LookupShutdownUi() {
     g_lookupQuit = true;
-    LookupClose();
+    LookupClose(L"", true);
     LkFreeSurface();
     if (g_popHwnd) {
         DestroyWindow(g_popHwnd);

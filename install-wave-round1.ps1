@@ -1,0 +1,28 @@
+# Dock round 1 polish: local@taskbar-dock-seelen-wave 1.9.2-seelenwave (100007) -> 1.9.3-seelenwave (100008).
+# Run elevated. No Explorer restart, no service restart: Windhawk reloads the mod in explorer.exe in place when
+# LibraryFileName changes. Settings are untouched.
+# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-wave-round1.reg (puts LibraryFileName back to
+# the 1.9.2 DLL, which stays in ProgramData), then restore the 1.9.2 source from installed\sources if wanted.
+$s = $PSScriptRoot
+$out = "$s\install-wave-round1-result.txt"
+$log = New-Object System.Collections.Generic.List[string]
+$ErrorActionPreference = 'Stop'   # any failed copy or registry write stops the script (caught and logged below)
+try {
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-wave-round1.reg" /y | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
+
+  $id = 'local@taskbar-dock-seelen-wave'; $ver = '1.9.3-seelenwave'; $serial = '100008'; $dll = "$($id)_$($ver)_$serial.dll"
+  $key = "HKLM:\SOFTWARE\Windhawk\Engine\Mods\$id"
+  if (-not (Test-Path "$s\build\64\$dll")) { throw "missing build\64\$dll (run build-wave.ps1)" }
+  if (-not (Test-Path $key)) { throw "mod key missing: $key" }
+  $log.Add("was: $((Get-ItemProperty $key).LibraryFileName)")
+  Copy-Item "$s\build\64\$dll" "C:\ProgramData\Windhawk\Engine\Mods\64\$dll" -Force
+  Copy-Item "$s\$id.wh.cpp" "C:\ProgramData\Windhawk\ModsSource\$id.wh.cpp" -Force
+  Set-ItemProperty $key -Name LibraryFileName -Value $dll -Type String
+  Set-ItemProperty $key -Name Version -Value $ver -Type String
+  Set-ItemProperty $key -Name SettingsChangeTime -Value ([int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -Type DWord
+  $log.Add("installed $dll")
+  $log.Add("ok")
+} catch { $log.Add("ERROR: $($_.Exception.Message)") }
+$log | Out-File $out
+$log

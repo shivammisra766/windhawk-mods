@@ -72,6 +72,27 @@ public:
     // Reserved, added by the module that first needs them: Images() for decoded art, PersistInt.
 };
 
+// ---- Island motion: the shared spec of ROUND1.md (one spring set for every mod) ----
+// MOVE: shape and content travel (response ~0.35 s, ratio 0.86). QUICK: hover grow, highlights (~0.28 s, 0.94).
+// Aliases of bar-core's constants in core/anim.inc, so the island cannot drift from the shared set.
+constexpr float kIslMoveK = kMoveK, kIslMoveC = kMoveC;
+constexpr float kIslQuickK = kQuickK, kIslQuickC = kQuickC;
+constexpr float kIslEpsPx = kSettlePx, kIslEpsUnit = kSettleUnit;  // Settle thresholds: pixels, 0..1 values.
+constexpr double kIslMaxDt = kMaxFrameDt;  // A stall never jumps a spring by more than two frames.
+
+// Here, before media/alerts/dash in the manifest, so every module can use it (island.inc used to own it).
+float Clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+
+// Real-time step for springs a module or the island owns (the bar's frame step only covers the body's).
+// at == 0 means "just woken": the first step is one frame.
+inline double IslStepDt(double& at, double now) {
+    double dt = at > 0 ? now - at : 1.0 / 60.0;
+    if (dt < 0) dt = 0;
+    if (dt > kIslMaxDt) dt = kIslMaxDt;
+    at = now;
+    return dt;
+}
+
 // ---- Stub modules: what P4 ships so the shell can be seen. Later agents replace or add to these. ----
 
 float ToDip(float px) { return px / Scale(); }
@@ -142,7 +163,21 @@ public:
         return {ToDip(StableWidth(ClockText(), size)) + 2 * kPillPadX + AlertsDotsReserve(), kNotchH};
     }
     void Draw(const DrawCtx& c) override {
-        DrawCentredText(c, ClockText(), c.rect, g_settings.dateAbove ? g_text.DefaultSize() * 0.85f : 0.0f);
+        const std::wstring text = ClockText();
+        if (g_settings.dateAbove) {  // Two centred lines.
+            DrawCentredText(c, text, c.rect, g_text.DefaultSize() * 0.85f);
+            return;
+        }
+        // One line: anchored at the left of its stable width, so a changing digit never shifts the date.
+        const float sw = StableWidth(text, 0.0f);
+        const float x = floorf((c.rect.left + c.rect.right) / 2.0f - sw / 2.0f + 0.5f);
+        D2D1_COLOR_F col = kFg;
+        col.a *= c.alpha;
+        c.brush->SetColor(col);
+        TextOpts o;
+        o.maxW = sw + 2.0f;
+        o.maxH = c.rect.bottom - c.rect.top;  // Centred vertically.
+        g_text.Draw(c.rt, text, x, c.rect.top, c.brush, o);
     }
 private:
     bool down_ = false;

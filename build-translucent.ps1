@@ -3,7 +3,7 @@
 # user's Terminal look (#C4000000). Upstream source kept as translucent-windows.orig.wh.cpp for diffs.
 # Builds both archs (the mod's @include is *); install-translucent.ps1 restricts it to 64-bit hosts first.
 $s = $PSScriptRoot
-$id = 'local@translucent-windows'; $ver = '1.8.2.2'; $serial = '600002'
+$id = 'local@translucent-windows'; $ver = '1.8.2.5'; $serial = '600005'
 $comp = 'C:\Program Files\Windhawk\Compiler'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $t = [IO.File]::ReadAllText("$s\$id.wh.cpp", $utf8)

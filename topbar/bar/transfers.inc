@@ -136,9 +136,10 @@ std::wstring XferMB(double bytes) {
 const D2D1_COLOR_F kXferGreen = Rgb(48, 209, 88);
 
 // The round badge: a progress ring around an arrow (up = to the phone), a tick, or a cross.
-void DrawXferBadge(const Pg& p, const XferEntry& e, float cx, float cy, float r) {
+// shown: the fraction as drawn (it glides between the agent's 2 s updates), or < 0 for the raw one.
+void DrawXferBadge(const Pg& p, const XferEntry& e, float cx, float cy, float r, float shown = -1.0f) {
     const D2D1_COLOR_F accent = e.up ? Rgb(10, 132, 255) : kXferGreen;
-    const float frac = e.state == XS_Done ? 1.0f : e.total > 0 ? (float)std::min(e.done / e.total, 1.0) : 0.0f;
+    const float frac = e.state == XS_Done ? 1.0f : shown >= 0 ? shown : e.total > 0 ? (float)std::min(e.done / e.total, 1.0) : 0.0f;
     const float k = r / 8.0f;  // Glyphs are drawn for r = 8.
     p.Ring(cx, cy, r, 2, kHairline);
     if (e.state == XS_Done) DrawArcFrac(p, cx, cy, r, 1.0f, 2, kXferGreen);
@@ -203,8 +204,14 @@ public:
 
     void Draw(const DrawCtx& c) override {
         if (!shown_) return;
+        StepProgress(c.now);
         if (c.view == View::Pill) DrawPill(c);
         else DrawPage(c);
+    }
+    // Progress glides to each new reading on the MOVE spring, so the ring and the track never jump.
+    bool Animating(View) const override {
+        for (const auto& kv : prog_) if (!kv.second.Settled()) return true;
+        return false;
     }
 
 protected:
@@ -271,7 +278,7 @@ private:
         const XferEntry& e = rows_.front();
         Pg p(c);
         const float h = (c.rect.bottom - c.rect.top) / c.scale;
-        DrawXferBadge(p, e, 20.0f, h / 2, 8.0f);
+        DrawXferBadge(p, e, 20.0f, h / 2, 8.0f, Shown(e));
         std::wstring right = Detail(e, true), main = e.name;
         if (e.state == XS_Waiting && !Pending(e)) main = WaitText(e);
         if (e.state == XS_Failed && !e.error.empty()) main = e.error;
@@ -294,7 +301,7 @@ private:
             const XferEntry& e = rows_[i];
             const float t = 38.0f + i * (rowH + gap), b = t + rowH;
             p.Fill(left, t, right, b, 10, kTile);
-            DrawXferBadge(p, e, left + 22, (t + b) / 2, 11.0f);
+            DrawXferBadge(p, e, left + 22, (t + b) / 2, 11.0f, Shown(e));
 
             // Buttons, right to left: cancel, then pause/resume.
             const bool live = XferLive(e.state) && !Pending(e);
@@ -334,7 +341,7 @@ private:
             p.Text(e.name, tx, t + 5, textRight, t + 23, 13, kFg, TF_Ellipsis, 600);
             p.Text(Detail(e, false), tx, t + 23, textRight, t + 39, 11, DetailColor(e), TF_Ellipsis);
             if (XferLive(e.state) && e.total > 0) {  // A hairline progress track along the row's foot.
-                const float frac = (float)std::min(e.done / e.total, 1.0);
+                const float frac = Shown(e);
                 p.Line(tx, b - 4, textRight, b - 4, 2.0f, kHairline);
                 if (frac > 0.002f) p.Line(tx, b - 4, tx + (textRight - tx) * frac, b - 4, 2.0f,
                                           e.state == XS_Paused ? kAmber : e.up ? Rgb(10, 132, 255) : kXferGreen);
@@ -371,6 +378,7 @@ private:
         const int wasState = rows_.empty() ? -1 : rows_.front().state;
         const size_t wasCount = rows_.size();
         rows_ = std::move(rows);
+        AimProgress();
         live_ = (int)live.size();
         outcomes_ = (int)done.size();
         shown_ = !rows_.empty();
@@ -381,6 +389,49 @@ private:
         else if (shown_) sv_->Invalidate();
     }
 
+    static float RawFrac(const XferEntry& e) {
+        if (e.state == XS_Done) return 1.0f;
+        return e.total > 0 ? (float)std::min(e.done / e.total, 1.0) : 0.0f;
+    }
+    float Shown(const XferEntry& e) const {
+        const auto it = prog_.find(e.id);
+        return it == prog_.end() ? RawFrac(e) : std::clamp(it->second.x, 0.0f, 1.0f);
+    }
+    // One spring per transfer on show: a new one starts where it is, a known one glides to the new
+    // reading from its current value and speed. Gone transfers drop theirs.
+    void AimProgress() {
+        std::map<std::wstring, Spring> keep;
+        bool moving = false, wasSettled = !Animating(View::Pill);
+        for (const XferEntry& e : rows_) {
+            const float to = RawFrac(e);
+            auto it = prog_.find(e.id);
+            Spring sp;
+            if (it == prog_.end()) {
+                sp.Unit();
+                sp.Snap(to);
+            } else {
+                sp = it->second;
+                if (fabsf(sp.target - to) > 0.0005f) {
+                    AmAim(sp, to, kAmMoveK, kAmMoveC);
+                    moving = true;
+                }
+            }
+            keep[e.id] = sp;
+        }
+        prog_ = std::move(keep);
+        if (moving && sv_) {
+            if (wasSettled) progT_ = QpcSeconds();
+            sv_->WakeAnimation();
+        }
+    }
+    void StepProgress(double now) {
+        if (now == progT_) return;  // Pill and page in one frame: step once.
+        for (auto& kv : prog_) AmStep(kv.second, now, progT_);
+        progT_ = now;
+    }
+
+    std::map<std::wstring, Spring> prog_;  // Transfer id -> drawn fraction.
+    double progT_ = 0;
     HANDLE thread_ = nullptr;
     XferSnap snap_;
     std::vector<XferEntry> rows_;  // rows_[0] is the pill's.

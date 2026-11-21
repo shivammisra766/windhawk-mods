@@ -795,10 +795,22 @@ public:
             p.Fill(358, ty, 360, ty + th, 1, kFg, 0.35f);
         }
         DrawChoice(c);
-        if (g_dropActive) p.Outline(3, 3, 377, 181, 14, 1.5f, kAccent, 0.8f);
+        // Drag feedback: the accent outline fades in while a drag is over the bar, out when it leaves.
+        glowT_ = AmStep(glow_, c.now, glowT_);
+        const float glow = std::clamp(glow_.x, 0.0f, 1.0f);
+        if (glow > 0.01f) p.Outline(3, 3, 377, 181, 14, 1.5f, kAccent, 0.8f * glow);
     }
 
-    bool Animating(View v) const override { return v == View::Dashboard && !choice_.Settled(); }
+    bool Animating(View v) const override { return v == View::Dashboard && (!choice_.Settled() || !glow_.Settled()); }
+
+    // A drag entered or left the bar or the island (ShelfDropTarget).
+    void DropChanged(bool active) {
+        const float to = active ? 1.0f : 0.0f;
+        if (glow_.target == to) return;
+        if (glow_.Settled()) glowT_ = QpcSeconds();
+        AmAim(glow_, to, kAmQuickK, kAmQuickC);
+        if (sv_) { sv_->WakeAnimation(); sv_->Invalidate(); }
+    }
 
     // After a drop: the card asks keep or send, for the dropped rows the phone can take. Keep is the default.
     void OfferPhone() {
@@ -854,6 +866,7 @@ protected:
         g_shelfChoiceOpen = false;
         choiceUntil_ = 0;
         choice_.Snap(0);
+        glow_.Snap(g_dropActive ? 1.0f : 0.0f);
         ArmTimer();
         for (ShelfItem& it : items_) {  // Keep the small CPU pixels as the cache; drop the GPU copies.
             if (it.icon) it.icon->bmp.Reset();
@@ -980,8 +993,8 @@ private:
     }
 
     void ShowChoice(bool on) {
-        choice_.Aim(on ? 1.0f : 0.0f, on ? kSpringExpandK : kSpringCollapseK, on ? kSpringExpandC : kSpringCollapseC);
-        choiceT_ = QpcSeconds();
+        if (choice_.Settled()) choiceT_ = QpcSeconds();  // Moving again: no stale step. Mid-way: keep the clock.
+        AmAim(choice_, on ? 1.0f : 0.0f, kAmMoveK, kAmMoveC);  // The MOVE spring, both ways, retargeted.
         if (sv_) { sv_->WakeAnimation(); sv_->Invalidate(); }
     }
 
@@ -1007,18 +1020,13 @@ private:
 
     // The drop card: rises over the bottom rows, dark and flat like the island.
     void DrawChoice(const DrawCtx& c) {
-        if (!choice_.Settled()) {
-            double dt = c.now - choiceT_;
-            if (dt > 0.05) dt = 0.05;
-            if (dt > 0) choice_.Step(dt);
-        }
-        choiceT_ = c.now;
+        choiceT_ = AmStep(choice_, c.now, choiceT_);
         const float a = std::clamp(choice_.x, 0.0f, 1.0f);
         if (a <= 0.01f) return;
         DrawCtx cc = c;
         cc.alpha *= a;
         Pg q(cc);
-        const float dy = (1.0f - choice_.x) * 22.0f;  // Overshoot shows as a small lift
+        const float dy = (1.0f - choice_.x) * kDropDip;  // Rises the spec's drop distance; overshoot shows as a small lift
         const float t = 116 + dy, b = 174 + dy;
         q.Fill(22, t, 358, b, 13, kTile);  // Solid: it covers the list under it.
         q.Outline(22.5f, t + 0.5f, 357.5f, b - 0.5f, 13, 1, kHairline);
@@ -1441,6 +1449,8 @@ private:
     ULONGLONG choiceUntil_ = 0;
     Spring choice_;                  // The card: 0 gone, 1 up.
     double choiceT_ = 0;
+    Spring glow_;                    // Drop outline: 0 none, 1 a drag is over the bar.
+    double glowT_ = 0;
 };
 
 ShelfPage g_shelf;
@@ -1469,6 +1479,7 @@ public:
             g_dropActive = true;
             g_dropLeft = 0;
             SetTimer(g_hwnd, kDropTimer, 120, nullptr);  // A passing drag does not flash the island open
+            g_shelf.DropChanged(true);
             IslandRepaint();
         }
         return S_OK;
@@ -1502,6 +1513,7 @@ private:
         g_dropActive = false;
         g_dropLeft = GetTickCount64();
         KillTimer(g_hwnd, kDropTimer);
+        g_shelf.DropChanged(false);
         IslandRepaint();
     }
     Com<IDropTargetHelper> helper_;

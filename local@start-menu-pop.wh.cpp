@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              start-menu-pop
 // @name            Start menu pop
-// @description     Pops Start out of the dock, and eases the search page into place
-// @version         2.5
+// @description     Eases Start and the search page into place on the shared open/close curves
+// @version         2.6
 // @author          local
 // @include         StartMenuExperienceHost.exe
 // @include         SearchHost.exe
@@ -37,15 +37,24 @@ using winrt::Windows::Foundation::Numerics::float3;
 
 namespace {
 
-constexpr float kFromScale = 0.25f;
-constexpr float kDockDistance = 90.0f;  // Scale origin below the frame: the dock.
-constexpr auto kOpenTime = std::chrono::milliseconds(260);
-constexpr auto kFadeTime = std::chrono::milliseconds(110);
-constexpr auto kCloseTime = std::chrono::milliseconds(120);
+// The shared motion set (ROUND1.md), the same numbers every mod uses.
+constexpr float kFromScale = 0.97f;  // Never below 0.95.
+constexpr auto kOpenTime = std::chrono::milliseconds(260);    // Open/enter.
+constexpr auto kOpenFadeTime = std::chrono::milliseconds(120);  // Fade in.
+constexpr auto kCloseTime = std::chrono::milliseconds(160);   // Close/exit scale.
+constexpr auto kCloseFadeTime = std::chrono::milliseconds(90);  // Fade out, on the exit curve.
+constexpr float2 kOpenC1{0.2f, 0.9f}, kOpenC2{0.25f, 1.0f};
+constexpr float2 kCloseC1{0.4f, 0.0f}, kCloseC2{1.0f, 1.0f};
+constexpr float2 kFadeC1{0.0f, 0.0f}, kFadeC2{0.58f, 1.0f};
 
-constexpr float kSearchFromScale = 0.97f;
-constexpr auto kSearchTime = std::chrono::milliseconds(200);
-constexpr auto kSearchFadeTime = std::chrono::milliseconds(140);
+// The visual sits at its open values (scale 1, opacity 1) with no close since: the mod's first
+// open (unless Start was hidden when it hooked, see HookOnUiThread), every Search open, or after an
+// unhook. The next open sets its start values first. Otherwise every animation starts from where
+// the last one is, so an interrupted open or close turns around smoothly instead of jumping back.
+bool g_visualAtFull = true;
+// Search: its open has played since it was last hidden. Re-activation while still visible (focus
+// back from Start) doesn't replay it.
+bool g_searchShown = false;
 
 HANDLE g_setupThread = nullptr;
 HANDLE g_stopEvent = nullptr;
@@ -93,55 +102,41 @@ FrameworkElement GetTarget() {
     return found;
 }
 
-void PlayStart(FrameworkElement const& frame, bool opening) {
-    auto visual = Hosting::ElementCompositionPreview::GetElementVisual(frame);
+// Opens: scale 0.97 -> 1 on the open curve, fade in. Closes: 1 -> 0.97 on the exit curve with the
+// fade. Both start from the current value ("this.StartingValue"), so a reversal mid-way is smooth.
+// Start scales from its bottom edge (toward the dock), Search from its top edge (under the bar).
+void PlayPop(FrameworkElement const& element, bool opening, bool fromBottom) {
+    auto visual = Hosting::ElementCompositionPreview::GetElementVisual(element);
     auto compositor = visual.Compositor();
-    visual.CenterPoint({(float)frame.ActualWidth() / 2.0f,
-                        (float)frame.ActualHeight() + kDockDistance, 0.0f});
+    visual.CenterPoint({(float)element.ActualWidth() / 2.0f,
+                        fromBottom ? (float)element.ActualHeight() : 0.0f, 0.0f});
 
+    const float3 small{kFromScale, kFromScale, 1.0f};
     auto scale = compositor.CreateVector3KeyFrameAnimation();
     auto fade = compositor.CreateScalarKeyFrameAnimation();
-    const float3 small{kFromScale, kFromScale, 1.0f};
-    const float3 full{1.0f, 1.0f, 1.0f};
+    scale.InsertExpressionKeyFrame(0.0f, L"this.StartingValue");
+    fade.InsertExpressionKeyFrame(0.0f, L"this.StartingValue");
+    auto fadeCurve = compositor.CreateCubicBezierEasingFunction(kFadeC1, kFadeC2);
 
     if (opening) {
-        auto overshoot = compositor.CreateCubicBezierEasingFunction(
-            float2{0.2f, 1.25f}, float2{0.4f, 1.0f});
-        scale.InsertKeyFrame(0.0f, small);
-        scale.InsertKeyFrame(1.0f, full, overshoot);
+        // Opens only follow a close (OnStateChange drops repeats), so at full means no close ran.
+        if (g_visualAtFull) {
+            visual.Scale(small);
+            visual.Opacity(0.0f);
+        }
+        scale.InsertKeyFrame(1.0f, float3{1.0f, 1.0f, 1.0f},
+                             compositor.CreateCubicBezierEasingFunction(kOpenC1, kOpenC2));
         scale.Duration(kOpenTime);
-        fade.InsertKeyFrame(0.0f, 0.0f);
-        fade.InsertKeyFrame(1.0f, 1.0f);
-        fade.Duration(kFadeTime);
+        fade.InsertKeyFrame(1.0f, 1.0f, fadeCurve);
+        fade.Duration(kOpenFadeTime);
+        g_visualAtFull = true;  // Where it ends.
     } else {
-        auto accelerate = compositor.CreateCubicBezierEasingFunction(
-            float2{0.5f, 0.0f}, float2{0.9f, 0.4f});
-        scale.InsertKeyFrame(0.0f, full);
-        scale.InsertKeyFrame(1.0f, small, accelerate);
+        scale.InsertKeyFrame(1.0f, small, compositor.CreateCubicBezierEasingFunction(kCloseC1, kCloseC2));
         scale.Duration(kCloseTime);
-        fade.InsertKeyFrame(0.0f, 1.0f);
-        fade.InsertKeyFrame(1.0f, 0.0f);
-        fade.Duration(kCloseTime);
+        fade.InsertKeyFrame(1.0f, 0.0f, compositor.CreateCubicBezierEasingFunction(kCloseC1, kCloseC2));
+        fade.Duration(kCloseFadeTime);
+        g_visualAtFull = false;
     }
-    visual.StartAnimation(L"Scale", scale);
-    visual.StartAnimation(L"Opacity", fade);
-}
-
-void PlaySearch(FrameworkElement const& page) {
-    auto visual = Hosting::ElementCompositionPreview::GetElementVisual(page);
-    auto compositor = visual.Compositor();
-    visual.CenterPoint({(float)page.ActualWidth() / 2.0f, 0.0f, 0.0f});
-
-    auto settle = compositor.CreateCubicBezierEasingFunction(
-        float2{0.1f, 0.9f}, float2{0.2f, 1.0f});
-    auto scale = compositor.CreateVector3KeyFrameAnimation();
-    scale.InsertKeyFrame(0.0f, float3{kSearchFromScale, kSearchFromScale, 1.0f});
-    scale.InsertKeyFrame(1.0f, float3{1.0f, 1.0f, 1.0f}, settle);
-    scale.Duration(kSearchTime);
-    auto fade = compositor.CreateScalarKeyFrameAnimation();
-    fade.InsertKeyFrame(0.0f, 0.0f);
-    fade.InsertKeyFrame(1.0f, 1.0f);
-    fade.Duration(kSearchFadeTime);
     visual.StartAnimation(L"Scale", scale);
     visual.StartAnimation(L"Opacity", fade);
 }
@@ -393,11 +388,13 @@ void OnStateChange(bool nowOpen) {
             return;
         }
         if (g_isSearch) {
-            if (nowOpen) {
-                PlaySearch(target);
+            // Search hides at once when it closes, so only its open is animated, once per showing.
+            if (nowOpen && !g_searchShown) {
+                g_searchShown = true;
+                PlayPop(target, true, false);
             }
         } else {
-            PlayStart(target, nowOpen);
+            PlayPop(target, nowOpen, true);
         }
     } catch (...) {
     }
@@ -469,6 +466,9 @@ void HookOnUiThread() {
                 g_isOpen = false;
                 return;
             }
+            if (!args.Visible()) {
+                g_searchShown = false;
+            }
             OnStateChange(args.Visible());
         });
     if (g_isSearch) {
@@ -504,6 +504,18 @@ void HookOnUiThread() {
             OnStateChange(active);
         });
     g_hooked = true;
+
+    // Start hidden now: put its frame in the closed pose already, so its first open never shows one
+    // frame at full size before the animation. Start only: its Activated event always plays the open,
+    // so the frame can't stay invisible. (Search's open is skipped on re-activation, so it isn't pre-set.)
+    if (!g_isSearch && !window.Visible()) {
+        if (auto target = GetTarget()) {
+            auto visual = Hosting::ElementCompositionPreview::GetElementVisual(target);
+            visual.Scale({kFromScale, kFromScale, 1.0f});
+            visual.Opacity(0.0f);
+            g_visualAtFull = false;
+        }
+    }
 }
 
 void UnhookOnUiThread() {
@@ -525,6 +537,8 @@ void UnhookOnUiThread() {
         visual.Scale({1.0f, 1.0f, 1.0f});
         visual.Opacity(1.0f);
     }
+    g_visualAtFull = true;
+    g_searchShown = false;
     g_target = nullptr;
     g_hooked = false;
 }

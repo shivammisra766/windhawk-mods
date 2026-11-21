@@ -1,6 +1,6 @@
 
 // Runs as a tool mod in its own process. Nothing polls: the bar redraws on Windows
-// events, one timer per minute for the clock, and a short timer only while the pill moves.
+// events, one timer per minute for the clock, and display frames (vsync) only while something moves.
 
 #include <windows.h>
 #include <objbase.h>

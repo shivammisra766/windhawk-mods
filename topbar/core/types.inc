@@ -79,8 +79,8 @@ constexpr float kBubblePad = 8.0f;     // Inside a side bubble, before the first
 constexpr float kBubbleClear = 12.0f;  // Least gap between the left bubble and the centre one.
 constexpr float kPanelGap = 8.0f;  // Between the bar and a native panel.
 constexpr float kPanelEdge = 8.0f;  // Keeps a panel this far from the screen edge.
-constexpr float kPanelDrop = 10.0f;  // A panel drops this far into place as it opens.
-constexpr int kPanelDropMs = 140;
+constexpr float kPanelDrop = kDropDip;  // A panel drops this far into place as it opens (anim.inc).
+constexpr int kPanelDropMs = kOpenMs;   // over the shared open curve's time
 constexpr int kPanelAnchorMs = 1500;  // A click anchors the panel it opens for this long.
 
 D2D1_COLOR_F Rgb(int r, int g, int b, int a = 255) {

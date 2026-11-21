@@ -2,7 +2,7 @@
 // @id              top-bar
 // @name            Top bar
 // @description     Top bar with three bubbles in the Seelen toolbar style, drawn with Direct2D
-// @version         4.12
+// @version         4.13
 // @author          local
 // @include         windhawk.exe
 // @compilerOptions -lgdi32 -luser32 -lshell32 -ladvapi32 -lole32 -lversion -lwininet -liphlpapi -luuid -ld2d1 -ldwrite -lwindowscodecs -ldwmapi -lruntimeobject -loleaut32 -lsetupapi -lpdh -lwbemuuid
@@ -74,7 +74,7 @@
 #line 1 "core/includes.inc"
 
 // Runs as a tool mod in its own process. Nothing polls: the bar redraws on Windows
-// events, one timer per minute for the clock, and a short timer only while the pill moves.
+// events, one timer per minute for the clock, and display frames (vsync) only while something moves.
 
 #include <windows.h>
 #include <objbase.h>
@@ -175,17 +175,84 @@ struct Pixmap {
 
 #line 1 "core/anim.inc"
 
-// ---- Springs and the frame clock ----
+// ---- Motion: the shared spec (ROUND1.md), springs and the frame clock ----
+// Every animation in the bar takes its numbers from here, so everything moves alike. Nothing else.
 
-// Damped spring in fixed 2 ms steps. Positions are unitless; eps and epsV decide when it has settled.
+// Springs, mass 1: x'' = k (target - x) - c x'.
+// MOVE: opening, closing, anything that travels or resizes (response about 0.35 s, damping ratio about 0.86).
+constexpr float kMoveK = 320.0f, kMoveC = 31.0f;
+// QUICK: hover grow and shrink, highlights, small sliders (about 0.28 s, ratio about 0.94).
+constexpr float kQuickK = 520.0f, kQuickC = 43.0f;
+// Settled when this close AND this slow; then the frame clock stops.
+constexpr float kSettlePx = 0.5f, kSettlePxV = 6.0f;          // pixel values (positions, sizes)
+constexpr float kSettleUnit = 0.002f, kSettleUnitV = 0.03f;   // 0..1 values (fades, mixes, fractions)
+// Longest step the springs take in one frame: a stall must not make anything jump.
+constexpr double kMaxFrameDt = 0.032;
+
+// Timed curves, where a spring does not fit (fades, fixed drops). Cubic Bezier control points x1, y1, x2, y2.
+constexpr int kOpenMs = 260;                                   // open / enter
+constexpr float kOpenCurve[4] = {0.2f, 0.9f, 0.25f, 1.0f};
+constexpr int kCloseMs = 160;                                  // close / exit: faster than entries
+constexpr float kCloseCurve[4] = {0.4f, 0.0f, 1.0f, 1.0f};
+constexpr int kFadeInMs = 120, kFadeOutMs = 90;                // fade only
+constexpr float kFadeCurve[4] = {0.0f, 0.0f, 0.58f, 1.0f};
+constexpr float kDropDip = 10.0f;                              // a panel drops this far as it opens
+constexpr float kScaleInFrom = 0.97f;                          // scale-in start; never below kScaleMin
+constexpr float kScaleMin = 0.95f;
+
+// CSS cubic-bezier(x1, y1, x2, y2) at progress t (0..1): solves x(u) = t by Newton, then bisection, returns y(u).
+float CubicBezier(const float (&p)[4], float t) {
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    auto bez = [](float a, float b, float u) {  // 1D cubic with end points 0 and 1
+        const float v = 1.0f - u;
+        return 3.0f * v * v * u * a + 3.0f * v * u * u * b + u * u * u;
+    };
+    auto dbez = [](float a, float b, float u) {
+        const float v = 1.0f - u;
+        return 3.0f * v * v * a + 6.0f * v * u * (b - a) + 3.0f * u * u * (1.0f - b);
+    };
+    float u = t;
+    for (int i = 0; i < 6; i++) {
+        const float d = dbez(p[0], p[2], u);
+        if (fabsf(d) < 1e-5f) break;
+        const float e = bez(p[0], p[2], u) - t;
+        if (fabsf(e) < 1e-5f) return bez(p[1], p[3], u);
+        u -= e / d;
+        if (u < 0.0f || u > 1.0f) break;
+    }
+    if (u < 0.0f || u > 1.0f || fabsf(bez(p[0], p[2], u) - t) > 1e-4f) {
+        float lo = 0.0f, hi = 1.0f;
+        u = t;
+        for (int i = 0; i < 24; i++) {
+            const float x = bez(p[0], p[2], u);
+            if (fabsf(x - t) < 1e-5f) break;
+            (x < t ? lo : hi) = u;
+            u = (lo + hi) / 2.0f;
+        }
+    }
+    return bez(p[1], p[3], u);
+}
+float Clamp01(float v);  // 0..1 clamp; defined in bar/island.inc, declared here so every part can use it.
+float EaseOpen(float t) { return CubicBezier(kOpenCurve, t); }
+float EaseClose(float t) { return CubicBezier(kCloseCurve, t); }
+float EaseFade(float t) { return CubicBezier(kFadeCurve, t); }
+
+// Damped spring in fixed 2 ms steps. Aim retargets from the current value and velocity, so an
+// interrupted animation never restarts. Defaults: the MOVE spring, settling as a 0..1 value.
 struct Spring {
     float x = 0, v = 0, target = 0;
-    float k = 320, c = 34;
-    float eps = 0.004f, epsV = 0.04f;
+    float k = kMoveK, c = kMoveC;
+    float eps = kSettleUnit, epsV = kSettleUnitV;
     void Aim(float t, float stiffness, float damping) { target = t; k = stiffness; c = damping; }
+    void Move(float t) { Aim(t, kMoveK, kMoveC); }    // the MOVE spring
+    void Quick(float t) { Aim(t, kQuickK, kQuickC); }  // the QUICK spring
+    Spring& Pixels() { eps = kSettlePx; epsV = kSettlePxV; return *this; }    // settles at half a pixel
+    Spring& Unit() { eps = kSettleUnit; epsV = kSettleUnitV; return *this; }  // settles at 0.002
     void Snap(float t) { x = target = t; v = 0; }
     bool Settled() const { return fabsf(x - target) < eps && fabsf(v) < epsV; }
     void Step(double dt) {
+        if (dt > kMaxFrameDt) dt = kMaxFrameDt;
         while (dt > 0) {
             const double h = dt < 0.002 ? dt : 0.002;
             const double a = k * (target - x) - c * v;
@@ -197,9 +264,9 @@ struct Spring {
     }
 };
 
-// Constants from the spec, to tune by eye.
-constexpr float kSpringExpandK = 380.0f, kSpringExpandC = 35.0f;
-constexpr float kSpringCollapseK = 260.0f, kSpringCollapseC = 32.0f;
+// Older names, kept so existing call sites compile: both are the MOVE spring now (the spec has one).
+constexpr float kSpringExpandK = kMoveK, kSpringExpandC = kMoveC;
+constexpr float kSpringCollapseK = kMoveK, kSpringCollapseC = kMoveC;
 
 double QpcSeconds() {
     static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
@@ -228,10 +295,15 @@ public:
         }
         if (event_) { CloseHandle(event_); event_ = nullptr; }
     }
-    void Wake() {  // Start posting frames.
+    void Wake() {  // Start posting frames. Counted: the island repaints on every frame after one of these.
+        wakes_++;
+        WakeQuiet();
+    }
+    void WakeQuiet() {  // Frames for the bar's own hover only: the island is not repainted for them.
         active_ = true;
         if (event_) SetEvent(event_);
     }
+    unsigned Wakes() const { return wakes_; }
     void Sleep() { active_ = false; }  // Called from the UI thread when nothing is animating.
     void Acked() { pending_ = false; }
     bool Active() const { return active_; }
@@ -243,7 +315,8 @@ private:
             while (c->active_ && !c->stop_) {
                 const double t0 = QpcSeconds();
                 const HRESULT hr = DwmFlush();
-                // DwmFlush can fail or return at once, for example on the lock screen: never spin.
+                // DwmFlush paces frames on vsync. It can fail or return at once (lock screen, no composition):
+                // then, and only then, wait one frame's time instead, so this never spins.
                 if (FAILED(hr) || QpcSeconds() - t0 < 0.002) ::Sleep(16);
                 if (!c->pending_.exchange(true)) PostMessageW(c->hwnd_, c->message_, 0, 0);
             }
@@ -257,6 +330,7 @@ private:
     std::atomic<bool> active_{false};
     std::atomic<bool> pending_{false};
     std::atomic<bool> stop_{false};
+    std::atomic<unsigned> wakes_{0};
 };
 
 #line 1 "core/types.inc"
@@ -341,8 +415,8 @@ constexpr float kBubblePad = 8.0f;     // Inside a side bubble, before the first
 constexpr float kBubbleClear = 12.0f;  // Least gap between the left bubble and the centre one.
 constexpr float kPanelGap = 8.0f;  // Between the bar and a native panel.
 constexpr float kPanelEdge = 8.0f;  // Keeps a panel this far from the screen edge.
-constexpr float kPanelDrop = 10.0f;  // A panel drops this far into place as it opens.
-constexpr int kPanelDropMs = 140;
+constexpr float kPanelDrop = kDropDip;  // A panel drops this far into place as it opens (anim.inc).
+constexpr int kPanelDropMs = kOpenMs;   // over the shared open curve's time
 constexpr int kPanelAnchorMs = 1500;  // A click anchors the panel it opens for this long.
 
 D2D1_COLOR_F Rgb(int r, int g, int b, int a = 255) {
@@ -1403,6 +1477,17 @@ RECT g_bubbleRect[kBubbles]{};  // As last painted: left, (centre: the island's 
 bool g_isDirty = false;  // The island needs drawing (see island.inc).
 float IslandMaxExpandedW();  // DIP, island.inc
 
+// Hover highlight (window.inc SetHover): the one under the pointer fades in, the one it left fades out.
+int g_hoverOutId = H_none;
+Spring g_hoverIn, g_hoverOut;  // 0..1 opacity of each highlight, on the QUICK spring.
+bool HoverSettled() { return g_hoverIn.Settled() && g_hoverOut.Settled(); }
+// Forgets the highlight at once, without a fade (the bar is hiding, or the pointer is gone with it).
+void ResetHover() {
+    g_hoverId = g_hoverOutId = H_none;
+    g_hoverIn.Snap(0.0f);
+    g_hoverOut.Snap(0.0f);
+}
+
 enum class CmdKind { Hover, Text, Icon, Avatar, Person, Pixmap, Tray };
 
 struct Cmd {
@@ -1488,25 +1573,33 @@ void Layout(int W, int H) {
     g_hits.clear();
     for (bool& b : g_hasBubble) b = false;
 
+    // Every edge lands on a whole device pixel (no blurred half-pixel edges at 125 or 150 %): sizes and
+    // spacings are rounded once here, and widths are rounded per item, so positions stay whole as they add up.
     const float bubbleH = roundf(kPillH * s);
     const float by = floorf((H - bubbleH) / 2.0f);
-    const float itemH = bubbleH - 4.0f * s;
-    const float itemY = by + 2.0f * s;
+    const float inset = roundf(2.0f * s);  // hover highlight inside the bubble, concentric with it
+    const float itemH = bubbleH - 2.0f * inset;
+    const float itemY = by + inset;
     const float cy = by + bubbleH / 2.0f;
     const float icon = roundf(kItem * s);
-    const float pad = kItemPad * s;
-    const float gap = kGap * s;
-    const float margin = kBubbleMargin * s;
-    const float bpad = kBubblePad * s;
+    const float pad = roundf(kItemPad * s);
+    const float gap = roundf(kGap * s);
+    const float margin = roundf(kBubbleMargin * s);
+    const float bpad = roundf(kBubblePad * s);
     g_bubbleRadius = bubbleH / 2.0f;
+    const float itemRadius = itemH / 2.0f;  // Bubbles are pills, so their highlights are pills too.
 
     auto addHit = [&](float x, float y, float w, float h, float radius, Action action, int id, int data = 0) {
+        x = roundf(x);
+        w = roundf(w);
         g_hits.push_back({{(LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h)}, action, id, data});
-        if (id == g_hoverId) {
+        const float alpha = id == g_hoverId ? g_hoverIn.x : id == g_hoverOutId ? g_hoverOut.x : 0.0f;
+        if (id != H_none && alpha > 0.004f) {
             Cmd c;
             c.kind = CmdKind::Hover;
             c.r = D2D1::RectF(x, y, x + w, y + h);
             c.radius = radius;
+            c.alpha = std::min(alpha, 1.0f);
             g_cmds.push_back(c);
         }
     };
@@ -1540,9 +1633,9 @@ void Layout(int W, int H) {
     // Right bubble: tray icons, Bluetooth, Wi-Fi, battery, settings, bell, laid out from the right edge.
     float right = W - margin - bpad;
     auto iconItem = [&](IconId id, Action action, int hitId) {
-        const float w = IconGeometries::Width(id, icon) + 2 * pad;
+        const float w = roundf(IconGeometries::Width(id, icon) + 2 * pad);
         right -= w;
-        addHit(right, itemY, w, itemH, kItemRadius * s, action, hitId);
+        addHit(right, itemY, w, itemH, itemRadius, action, hitId);
         iconCmd(id, right + w / 2.0f, cy, icon);
         right -= gap;
     };
@@ -1557,9 +1650,9 @@ void Layout(int W, int H) {
         const IconId battery = BatteryIcon();
         const float batteryW = IconGeometries::Width(battery, icon);
         const float boltW = g_charging ? IconGeometries::Width(I_bolt, icon) + space : 0.0f;
-        const float w = boltW + batteryW + space + labelW + 2 * pad;
+        const float w = ceilf(boltW + batteryW + space + labelW + 2 * pad);
         right -= w;
-        addHit(right, itemY, w, itemH, kItemRadius * s, Action::QuickSettings, H_battery);
+        addHit(right, itemY, w, itemH, itemRadius, Action::QuickSettings, H_battery);
         float x = right + pad;
         if (g_charging) {
             iconCmd(I_bolt, x + IconGeometries::Width(I_bolt, icon) / 2.0f, cy, icon);
@@ -1567,7 +1660,7 @@ void Layout(int W, int H) {
         }
         iconCmd(battery, x + batteryW / 2.0f, cy, icon);
         x += batteryW + space;
-        text(label, x, itemY, labelW + 2, itemH);
+        text(label, roundf(x), itemY, labelW + 2, itemH);
         right -= gap;
     }
     iconItem(g_connected ? I_wifi : I_offline, Action::Wifi, H_wifi);
@@ -1578,7 +1671,7 @@ void Layout(int W, int H) {
         }
         const float w = icon + 2 * pad;
         right -= w;
-        addHit(right, itemY, w, itemH, kItemRadius * s, Action::TrayIcon, H_trayBase + g_tray[i].uid, i);
+        addHit(right, itemY, w, itemH, itemRadius, Action::TrayIcon, H_trayBase + g_tray[i].uid, i);
         image(CmdKind::Tray, g_tray[i].pix, right + pad, cy - icon / 2.0f, icon);
         right -= gap;
     }
@@ -1588,10 +1681,10 @@ void Layout(int W, int H) {
     // Left bubble: user, separator, app, separator, title. It gives way to the pill as it grows.
     float left = margin + bpad;
     const float slot = icon + 2 * pad;
-    addHit(left, itemY, slot, itemH, kItemRadius * s, Action::Profile, H_profile);
-    const float avatarY = cy - icon / 2.0f;
+    addHit(left, itemY, slot, itemH, itemRadius, Action::Profile, H_profile);
+    const float avatarY = roundf(cy - icon / 2.0f);
     if (g_avatar) {
-        image(CmdKind::Avatar, g_avatar, left + pad, avatarY, icon, kItemRadius * s);
+        image(CmdKind::Avatar, g_avatar, left + pad, avatarY, icon, icon / 2.0f);  // round, like the pill around it
     } else {
         Cmd c;
         c.kind = CmdKind::Person;
@@ -1610,7 +1703,7 @@ void Layout(int W, int H) {
             text(str, left + pad, itemY, w + 2, itemH);
             drawnRight = left + pad + w;
         }
-        left += w + 2 * pad + gap;
+        left = roundf(left + w + 2 * pad + gap);
     };
     textItem(L"|");
     if (!g_appName.empty()) {
@@ -1619,12 +1712,12 @@ void Layout(int W, int H) {
             drawnRight = std::max(drawnRight, left + pad + icon);
         }
         const float nameW = g_text.Measure(g_appName);
-        const float nameX = left + pad + icon + g_text.Measure(L"  ");
+        const float nameX = roundf(left + pad + icon + g_text.Measure(L"  "));
         if (nameX + nameW < limit) {
             text(g_appName, nameX, itemY, nameW + 2, itemH);
             drawnRight = nameX + nameW;
         }
-        left = nameX + nameW + pad + gap;
+        left = roundf(nameX + nameW + pad + gap);
     }
     if (!g_title.empty()) {
         textItem(L"-");
@@ -1634,7 +1727,7 @@ void Layout(int W, int H) {
             drawnRight = titleX + std::min(g_text.Measure(g_title), limit - titleX);
         }
     }
-    g_bubbles[0] = D2D1::RectF(margin, by, drawnRight + bpad, by + bubbleH);
+    g_bubbles[0] = D2D1::RectF(margin, by, ceilf(drawnRight + bpad), by + bubbleH);
     g_hasBubble[0] = true;
 }
 
@@ -1664,7 +1757,7 @@ void DrawFrame(ID2D1RenderTarget* rt) {
     for (const Cmd& c : g_cmds) {
         switch (c.kind) {
             case CmdKind::Hover:
-                color(kTile);  // The theme's hover: Start's tile.
+                color(kTile, c.alpha);  // The theme's hover: Start's tile, faded in and out (SetHover).
                 rt->FillRoundedRectangle(D2D1::RoundedRect(c.r, c.radius, c.radius), brush);
                 break;
             case CmdKind::Text: {
@@ -1867,6 +1960,27 @@ public:
     // Reserved, added by the module that first needs them: Images() for decoded art, PersistInt.
 };
 
+// ---- Island motion: the shared spec of ROUND1.md (one spring set for every mod) ----
+// MOVE: shape and content travel (response ~0.35 s, ratio 0.86). QUICK: hover grow, highlights (~0.28 s, 0.94).
+// Aliases of bar-core's constants in core/anim.inc, so the island cannot drift from the shared set.
+constexpr float kIslMoveK = kMoveK, kIslMoveC = kMoveC;
+constexpr float kIslQuickK = kQuickK, kIslQuickC = kQuickC;
+constexpr float kIslEpsPx = kSettlePx, kIslEpsUnit = kSettleUnit;  // Settle thresholds: pixels, 0..1 values.
+constexpr double kIslMaxDt = kMaxFrameDt;  // A stall never jumps a spring by more than two frames.
+
+// Here, before media/alerts/dash in the manifest, so every module can use it (island.inc used to own it).
+float Clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+
+// Real-time step for springs a module or the island owns (the bar's frame step only covers the body's).
+// at == 0 means "just woken": the first step is one frame.
+inline double IslStepDt(double& at, double now) {
+    double dt = at > 0 ? now - at : 1.0 / 60.0;
+    if (dt < 0) dt = 0;
+    if (dt > kIslMaxDt) dt = kIslMaxDt;
+    at = now;
+    return dt;
+}
+
 // ---- Stub modules: what P4 ships so the shell can be seen. Later agents replace or add to these. ----
 
 float ToDip(float px) { return px / Scale(); }
@@ -1937,7 +2051,21 @@ public:
         return {ToDip(StableWidth(ClockText(), size)) + 2 * kPillPadX + AlertsDotsReserve(), kNotchH};
     }
     void Draw(const DrawCtx& c) override {
-        DrawCentredText(c, ClockText(), c.rect, g_settings.dateAbove ? g_text.DefaultSize() * 0.85f : 0.0f);
+        const std::wstring text = ClockText();
+        if (g_settings.dateAbove) {  // Two centred lines.
+            DrawCentredText(c, text, c.rect, g_text.DefaultSize() * 0.85f);
+            return;
+        }
+        // One line: anchored at the left of its stable width, so a changing digit never shifts the date.
+        const float sw = StableWidth(text, 0.0f);
+        const float x = floorf((c.rect.left + c.rect.right) / 2.0f - sw / 2.0f + 0.5f);
+        D2D1_COLOR_F col = kFg;
+        col.a *= c.alpha;
+        c.brush->SetColor(col);
+        TextOpts o;
+        o.maxW = sw + 2.0f;
+        o.maxH = c.rect.bottom - c.rect.top;  // Centred vertically.
+        g_text.Draw(c.rt, text, x, c.rect.top, c.brush, o);
     }
 private:
     bool down_ = false;
@@ -1951,6 +2079,31 @@ ClockModule g_clockModule;
 
 extern Services g_services;  // Defined in island.inc.
 extern LayeredSurface g_isSurface;
+
+// ---- Shared motion for the island's content (media, shelf, alerts, transfers) ----
+// Thin helpers over core/anim.inc (bar-core's spec constants: kMoveK/C, kQuickK/C, kSettleUnit, kMaxFrameDt,
+// EaseFade, kFadeInMs). This is the first file of the bar-alerts-media unit in the manifest, so the later ones
+// use these too.
+constexpr float kAmMoveK = kMoveK, kAmMoveC = kMoveC;
+constexpr float kAmQuickK = kQuickK, kAmQuickC = kQuickC;
+constexpr double kAmFadeIn = kFadeInMs / 1000.0;
+
+// The fade-only curve, 0..1 over kFadeInMs from start.
+float AmFade(double now, double start) { return EaseFade((float)((now - start) / kAmFadeIn)); }
+// A 0..1 spring on the given constants; retargets from where it is (value and velocity), never restarts.
+void AmAim(Spring& sp, float to, float k, float c) {
+    sp.Unit();
+    sp.Aim(to, k, c);
+}
+// Steps a spring by real elapsed time, clamped; returns the time to keep for the next step.
+double AmStep(Spring& sp, double now, double last) {
+    if (!sp.Settled()) {
+        double dt = now - last;
+        if (dt > kMaxFrameDt) dt = kMaxFrameDt;
+        if (dt > 0) sp.Step(dt);
+    }
+    return now;
+}
 
 namespace wm = winrt::Windows::Media::Control;
 namespace ws = winrt::Windows::Storage::Streams;
@@ -2838,7 +2991,11 @@ public:
     }
 
     bool Animating(View v) const override {
-        return v == View::Dashboard && snap_ && (snap_->playing || morph_ != (snap_->playing ? 1.0f : 0.0f));
+        if (!snap_) return false;
+        // Album art cross-fade, pill and page; DrawArt ends it. Bounded by time too, so a fade that is never
+        // drawn again (the track went away mid-fade) cannot keep the frame clock running.
+        if (prevHad_ && QpcSeconds() - artT0_ < kAmFadeIn + 0.05) return true;
+        return v == View::Dashboard && (snap_->playing || BarsLive() || !morph_.Settled() || !scrub_.Settled());
     }
 
     void OnVisibility(View v, bool shown) override {
@@ -2867,6 +3024,16 @@ private:
     void OnSnapshot() {
         auto old = snap_;
         snap_ = engine_.Snapshot();
+        // New art (or art gone): the old picture stays under the new one while it fades in.
+        if (!snap_->has) {  // Nothing plays any more: no fade to finish.
+            prevHad_ = false;
+            prevArtSrc_.reset();
+            artPrev_ = Img{};
+        } else if (old && old->has && old->art != snap_->art) {
+            prevArtSrc_ = old->art;
+            prevHad_ = true;
+            artT0_ = QpcSeconds();
+        }
         const bool presence = !old || old->has != snap_->has;
         const bool dockChange = !old || old->sources.size() != snap_->sources.size();
         if (snap_->has && snap_->trackSeq != lastSeq_) {
@@ -2881,14 +3048,19 @@ private:
         services_->WakeAnimation();
     }
 
-    // Collapsed: bars move at about 12 fps, only while the pill shows and music plays. Otherwise no timer.
+    // Collapsed: bars move at about 12 fps, only while the pill shows and music plays, and for the half
+    // second after a pause while they fall back to dots. Otherwise no timer.
     void UpdateTimer() {
-        const bool want = visPill_ && snap_ && snap_->has && snap_->playing;
+        const bool want = visPill_ && snap_ && snap_->has && (snap_->playing || BarsLive());
         if (want == timerOn_) return;
         timerOn_ = want;
         if (want) {
-            meter_.Reset();
-            services_->SetTimer(this, 80, [this] { Sample(); services_->Invalidate(); });
+            if (snap_->playing) meter_.Reset();
+            services_->SetTimer(this, 80, [this] {
+                Sample();
+                services_->Invalidate();
+                if (!snap_ || !snap_->playing) UpdateTimer();  // Stops itself once the bars are down.
+            });
         } else {
             services_->KillTimer(this);
             services_->Invalidate();
@@ -2911,15 +3083,20 @@ private:
 
     void Sample() {
         float peak = 0;
-        if (EnsureMeter()) {
+        if (snap_ && snap_->playing && EnsureMeter()) {
             if (FAILED(meter_->GetPeakValue(&peak))) { meter_.Reset(); peak = 0; }  // Default device changed: re-resolve.
         }
-        float v = std::min(1.0f, sqrtf(peak) * 1.15f);
-        if (!snap_ || !snap_->playing) v = 0;
+        float v = 0;
+        if (snap_ && snap_->playing) v = std::min(1.0f, sqrtf(peak) * 1.15f);
         const float prev = hist_[(histPos_ + kBarsHist - 1) % kBarsHist];
         v = v > prev ? prev * 0.3f + v * 0.7f : prev * 0.15f + v * 0.85f;  // Attack 0.7, release 0.85, as the old one.
+        if (v < 0.01f) v = 0;
         hist_[histPos_] = v;
         histPos_ = (histPos_ + 1) % kBarsHist;
+    }
+    bool BarsLive() const {
+        for (float h : hist_) if (h > 0) return true;
+        return false;
     }
 
     // ---- Images ----
@@ -2961,10 +3138,29 @@ private:
         c.brush->SetColor(col);
     }
 
+    // The current art, over the previous one while it fades in (fade-only curve), so a track change
+    // never pops. The previous picture is released once the fade is over.
     void DrawArt(const DrawCtx& c, D2D1_RECT_F r, float radius) {
+        if (prevHad_) {
+            const float t = AmFade(c.now, artT0_);
+            if (t < 1.0f) {
+                DrawArtLayer(c, r, radius, prevArtSrc_, artPrev_, 1.0f);
+                DrawArtLayer(c, r, radius, snap_->art, art_, t);
+                return;
+            }
+            prevHad_ = false;
+            prevArtSrc_.reset();
+            artPrev_ = Img{};
+        }
+        DrawArtLayer(c, r, radius, snap_->art, art_, 1.0f);
+    }
+
+    void DrawArtLayer(const DrawCtx& c0, D2D1_RECT_F r, float radius, const std::shared_ptr<const MArt>& a, Img& img, float k) {
+        DrawCtx c = c0;
+        c.alpha *= k;
         const float s = c.scale;
-        if (snap_->art) {
-            if (ID2D1Bitmap* b = BitmapFor(c.rt, art_, snap_->art)) { FillBitmapRounded(c.rt, b, r, radius * s, c.alpha); return; }
+        if (a) {
+            if (ID2D1Bitmap* b = BitmapFor(c.rt, img, a)) { FillBitmapRounded(c.rt, b, r, radius * s, c.alpha); return; }
         }
         SetCol(c, Accent(), 0.24f);
         c.rt->FillRoundedRectangle(D2D1::RoundedRect(r, radius * s, radius * s), c.brush);
@@ -2982,15 +3178,18 @@ private:
         const float s = c.scale;
         const float gap = 1.6f * s;
         const float bw = (w - (n - 1) * gap) / n;
+        const bool live = BarsLive();
         for (int i = 0; i < n; i++) {
-            if (!snap_->playing) {
+            if (!snap_->playing && !live) {
                 SetCol(c, kFg, 0.5f);
                 c.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + i * (bw + gap) + bw / 2, y + h / 2), bw / 2, bw / 2), c.brush);
                 continue;
             }
             const float amp = hist_[(histPos_ + kBarsHist - n + i + kBarsHist) % kBarsHist];
-            const float bh = std::max(3.0f * s, amp * 0.86f * h);
-            SetCol(c, Accent(), 0.45f + 0.5f * amp);
+            // Paused: the bars fall to the dots' size and colour, then the dots take over.
+            const float bh = std::max(snap_->playing ? 3.0f * s : bw, amp * 0.86f * h);
+            if (snap_->playing) SetCol(c, Accent(), 0.45f + 0.5f * amp);
+            else SetCol(c, kFg, 0.5f);
             const float bx = x + i * (bw + gap);
             c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx, y + (h - bh) / 2, bx + bw, y + (h + bh) / 2), bw / 2, bw / 2), c.brush);
         }
@@ -3058,9 +3257,20 @@ private:
     void DrawPlayer(const DrawCtx& c) {
         const MSnap& m = *snap_;
         const float s = c.scale;
-        morph_ += (((m.playing ? 1.0f : 0.0f) - morph_) * std::min(1.0f, (float)c.dt * 14.0f));
-        if (fabsf(morph_ - (m.playing ? 1.0f : 0.0f)) < 0.01f) morph_ = m.playing ? 1.0f : 0.0f;
-        if (m.playing && c.now - lastSample_ >= 0.033) { Sample(); lastSample_ = c.now; }
+        // Play/pause morph and the scrubber's grab size on the quick spring, retargeted mid-way.
+        const float wantMorph = m.playing ? 1.0f : 0.0f, wantGrab = dragging_ ? 1.0f : 0.0f;
+        if (!morphInit_) { morphInit_ = true; morph_.Snap(wantMorph); }
+        if (morph_.target != wantMorph) {
+            if (morph_.Settled() && scrub_.Settled()) springT_ = c.now;
+            AmAim(morph_, wantMorph, kAmQuickK, kAmQuickC);
+        }
+        if (scrub_.target != wantGrab) {
+            if (morph_.Settled() && scrub_.Settled()) springT_ = c.now;
+            AmAim(scrub_, wantGrab, kAmQuickK, kAmQuickC);
+        }
+        AmStep(morph_, c.now, springT_);
+        springT_ = AmStep(scrub_, c.now, springT_);
+        if ((m.playing || BarsLive()) && c.now - lastSample_ >= 0.033) { Sample(); lastSample_ = c.now; }
 
         // Album wash: a soft radial of the accent from the top middle.
         {
@@ -3110,14 +3320,15 @@ private:
             const long long pos = CurPos();
             const float frac = (float)pos / (float)m.durMs;
             const auto tr = R(c, 72, 111.5f, 236, 5);
-            const float cx = tr.left + frac * (tr.right - tr.left), half = (dragging_ ? 3.5f : 2.5f) * s;
+            const float grab = std::clamp(scrub_.x, 0.0f, 1.0f);
+            const float cx = tr.left + frac * (tr.right - tr.left), half = (2.5f + 1.0f * grab) * s;
             SetCol(c, kTile, m.canSeek ? 1.0f : 0.5f);  // Track.
             c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left, (tr.top + tr.bottom) / 2 - half, tr.right, (tr.top + tr.bottom) / 2 + half), half, half), c.brush);
             SetCol(c, Accent(), m.canSeek ? 1.0f : 0.5f);
             c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left, (tr.top + tr.bottom) / 2 - half, cx, (tr.top + tr.bottom) / 2 + half), half, half), c.brush);
             if (m.canSeek) {
-                const float rad = (dragging_ ? 6.5f : 4.5f) * s, my = (tr.top + tr.bottom) / 2;
-                if (dragging_) { SetCol(c, Accent(), 0.22f); c.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, my), rad * 2.2f, rad * 2.2f), c.brush); }
+                const float rad = (4.5f + 2.0f * grab) * s, my = (tr.top + tr.bottom) / 2;
+                if (grab > 0.01f) { SetCol(c, Accent(), 0.22f * grab); c.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, my), rad * 2.2f, rad * 2.2f), c.brush); }
                 SetCol(c, Accent());
                 c.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, my), rad + 1.6f * s, rad + 1.6f * s), c.brush);
                 SetCol(c, Rgb(255, 255, 255));
@@ -3150,7 +3361,7 @@ private:
             else SetCol(c, kTile, (hot ? 1.0f : 0.5f) * (b.enabled ? 1.0f : 0.5f));  // Skip buttons: half a tile until hovered.
             c.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cxm + b.dx * s, cyb), rad, rad), c.brush);
             SetCol(c, kFg, (big ? (hot ? 1.0f : 0.88f) : (hot ? 0.92f : 0.62f)) * (b.enabled ? 1.0f : 0.35f));
-            if (big) DrawPlayPause(c, cxm, cyb, 18 * s * (down ? 0.87f : 1.0f), morph_);
+            if (big) DrawPlayPause(c, cxm, cyb, 18 * s * (down ? 0.87f : 1.0f), std::clamp(morph_.x, 0.0f, 1.0f));
             else DrawSkip(c, cxm + b.dx * s, cyb, 12 * s * (down ? 0.87f : 1.0f), b.z == Z_next);
         }
 
@@ -3227,13 +3438,18 @@ private:
     unsigned lastSeq_ = ~0u;
     bool autoExpand_ = true, visPill_ = false, visDash_ = false, timerOn_ = false;
     std::wstring blocklist_;
-    Img art_;
+    Img art_, artPrev_;
+    std::shared_ptr<const MArt> prevArtSrc_;  // The art being faded out, until the fade is over.
+    bool prevHad_ = false;
+    double artT0_ = 0;
     std::unordered_map<std::wstring, Img> srcImg_;
     Com<IMeterInfo> meter_;
     float hist_[kBarsHist] = {};
     int histPos_ = 0;
     double lastSample_ = 0;
-    float morph_ = 0;
+    Spring morph_, scrub_;  // Play/pause morph 0..1; scrubber grab 0..1.
+    bool morphInit_ = false;
+    double springT_ = 0;
     Zone hover_ = Z_none, pressed_ = Z_none;
     bool dragging_ = false;
     float dragFrac_ = 0;
@@ -3317,6 +3533,16 @@ const D2D1_COLOR_F kRed = Rgb(255, 89, 82);
 const D2D1_COLOR_F kInk = Rgb(16, 16, 16);
 
 constexpr float kPageW = 380.0f, kPageH = 184.0f;
+// One content frame for every page: 24 DIP at the left, 20 top and bottom, and 28 at the right, where the
+// page dots hang (island.inc, 10 DIP from the edge). Cards are the theme's 10 DIP radius, buttons full pills.
+constexpr float kPadL = 24.0f, kPadT = 20.0f;
+constexpr float kContentR = kPageW - 28.0f, kContentB = kPageH - 20.0f;
+constexpr float kCardRadius = 10.0f;
+
+D2D1_COLOR_F MixColor(D2D1_COLOR_F a, D2D1_COLOR_F b, float t) {
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    return D2D1::ColorF(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t);
+}
 enum TextFlag { TF_Center = 1, TF_Right = 2, TF_Ellipsis = 4, TF_Wrap = 8 };
 
 std::string Utf8(const std::wstring& w) {
@@ -3492,6 +3718,7 @@ public:
     void OnVisibility(View v, bool shown) override {
         if (v != View::Dashboard || shown == shown_) return;
         shown_ = shown;
+        ResetHover();
         hover_ = down_ = 0;
         if (shown) Shown(); else Hidden();
     }
@@ -3503,6 +3730,7 @@ public:
         }
         if (e.kind == PointerEvent::Down) down_ = id;
         bool changed = id != hover_;
+        if (changed && hoverFades_) HoverChanged(hover_, id);
         hover_ = id;
         if (e.kind == PointerEvent::Up) {
             const int was = down_;
@@ -3513,15 +3741,54 @@ public:
         if (changed && sv_) sv_->Invalidate();
         return id != 0;
     }
+    bool Animating(View v) const override { return v == View::Dashboard && hoverFades_ && !hoverIn_.Settled(); }
 protected:
     virtual void Shown() {}
     virtual void Hidden() {}
     virtual void Click(int) {}
     void Hit(float l, float t, float r, float b, int id) { hits_.push_back({l, t, r, b, id}); }
+    // How lit a hover target is, 0..1: the new one rises while the old one fades, both on the QUICK spring.
+    // Pages that set hoverFades_ call it from Draw, which is where the spring steps.
+    float HoverAmt(int id, double now) {
+        if (!hoverIn_.Settled()) hoverIn_.Step(IslStepDt(hoverAt_, now));
+        else hoverAt_ = 0;
+        return HoverAmtNow(id);
+    }
+    void ResetHover() {  // Shown or hidden: nothing stays lit from before.
+        hoverIn_.Snap(1.0f);
+        prevHover_ = 0;
+        prevAmt_ = 0;
+        hoverAt_ = 0;
+    }
     Services* sv_ = nullptr;
     bool shown_ = false;
+    bool hoverFades_ = false;
     int hover_ = 0, down_ = 0;
     std::vector<HitRect> hits_;
+private:
+    float HoverAmtNow(int id) const {
+        if (!id) return 0.0f;
+        const float in = std::min(std::max(hoverIn_.x, 0.0f), 1.0f);
+        float a = 0;
+        if (id == hover_) a += in;
+        if (id == prevHover_) a += prevAmt_ * (1.0f - in);
+        return std::min(a, 1.0f);
+    }
+    void HoverChanged(int from, int to) {
+        const float fromAmt = HoverAmtNow(from), toAmt = HoverAmtNow(to);
+        prevHover_ = from;
+        prevAmt_ = fromAmt;
+        hoverIn_.eps = kIslEpsUnit;
+        hoverIn_.x = to ? toAmt : 0.0f;  // Retarget from what shows now.
+        hoverIn_.v = 0;
+        hoverIn_.Aim(1.0f, kIslQuickK, kIslQuickC);
+        hoverAt_ = 0;
+        if (sv_) sv_->WakeAnimation();
+    }
+    Spring hoverIn_;
+    double hoverAt_ = 0;
+    int prevHover_ = 0;
+    float prevAmt_ = 0;
 };
 
 // ---- Idle ----
@@ -3536,8 +3803,9 @@ public:
         wchar_t tm[40] = {}, dt[64] = {};
         GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, tm, 40);
         GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"dddd, MMMM d", dt, 64, nullptr);
-        p.Text(tm, 0, 44, 360, 112, 56, kFg, TF_Center, 700);
-        p.Text(dt, 0, 114, 360, 138, 16, kMuted, TF_Center, 600);
+        const float mid = (kPadL + kContentR) / 2.0f;
+        p.Text(tm, kPadL, 36, kContentR, 104, 56, kFg, TF_Center, 700);
+        p.Text(dt, kPadL, 106, kContentR, 130, 16, kMuted, TF_Center, 600);
         if (g_battery >= 0) {
             wchar_t line[64];
             if (!g_charging && life_ != 0xFFFFFFFFu && life_ > 0) {
@@ -3546,12 +3814,12 @@ public:
                 swprintf_s(line, L"%d%%", g_battery);
             }
             const float tw = TextWidth(line, 11);
-            const float x0 = 180.0f - (tw + 22.0f) / 2.0f;
+            const float x0 = floorf(mid - (tw + 22.0f) / 2.0f + 0.5f);
             const bool low = !g_charging && g_battery <= 20;
             IconId icon = g_charging ? I_bolt : g_battery >= 90 ? I_batfull : g_battery >= 60 ? I_bathigh : g_battery >= 35 ? I_batmed : g_battery >= 15 ? I_batlow : I_batwarn;
             p.Col(low ? kRed : kFg);
-            g_icons.Draw(c.rt, c.brush, icon, p.X(x0 + 7), p.Y(160), 14.0f * c.scale);
-            p.Text(line, x0 + 22, 150, x0 + 22 + tw + 4, 170, 11, low ? kRed : kMuted);
+            g_icons.Draw(c.rt, c.brush, icon, p.X(x0 + 7), p.Y(152), 14.0f * c.scale);
+            p.Text(line, x0 + 22, 142, x0 + 22 + tw + 4, 162, 11, low ? kRed : kMuted);
         }
     }
 protected:
@@ -3595,17 +3863,19 @@ public:
         const int dim = DaysInMonth(now.wYear, now.wMonth);
         const int rows = (startIdx + dim + 6) / 7;
 
-        p.Fill(22, 16, 115, 164, 12, kTile);
-        p.Text(month, 28, 22, 112, 38, 12, kAccent, TF_Ellipsis, 700);
+        // Day tile and month grid share the content frame's top and bottom.
+        const float tl = kPadL, tr = kPadL + 92;
+        p.Fill(tl, kPadT, tr, kContentB, kCardRadius, kTile);
+        p.Text(month, tl + 10, kPadT + 6, tr - 8, kPadT + 22, 12, kAccent, TF_Ellipsis, 700);
         wchar_t year[8];
         swprintf_s(year, L"%d", now.wYear);
-        p.Text(year, 28, 37, 112, 52, 11, kMuted);
+        p.Text(year, tl + 10, kPadT + 21, tr - 8, kPadT + 36, 11, kMuted);
         wchar_t day[8];
         swprintf_s(day, L"%d", now.wDay);
-        p.Text(day, 22, 50, 115, 138, 63, kFg, TF_Center, 700);
-        p.Text(wday, 26, 140, 112, 158, 12, kMuted, TF_Center | TF_Ellipsis, 700);
+        p.Text(day, tl, kPadT + 34, tr, kContentB - 24, 63, kFg, TF_Center, 700);
+        p.Text(wday, tl + 6, kContentB - 24, tr - 6, kContentB - 6, 12, kMuted, TF_Center | TF_Ellipsis, 700);
 
-        const float gx = 134, gy = 16, col = 28, headH = 18;
+        const float gx = 134, gy = kPadT, col = 31, headH = 18;  // 7 columns: 134..351.
         for (int i = 0; i < 7; i++) {
             const int mon = ((int)first + i) % 7;
             wchar_t nm[8] = {};
@@ -3614,7 +3884,7 @@ public:
             p.Text(ch, gx + i * col, gy, gx + (i + 1) * col, gy + headH, 11, kMuted, TF_Center, 600);
         }
         p.Line(gx, gy + headH + 3, gx + 7 * col, gy + headH + 3, 1, kHairline);
-        const float top = gy + headH + 7, rowH = (kPageH - 14 - top) / rows;
+        const float top = gy + headH + 7, rowH = (kContentB - top) / rows;
         const float rad = std::min(col, rowH) / 2.0f - 1.5f;
         for (int d = 1; d <= dim; d++) {
             const int idx = startIdx + d - 1, r = idx / 7, cc = idx % 7;
@@ -3732,19 +4002,22 @@ public:
         cards[5] = {L"DISK C:", diskTotal_ > 0.1 ? dk : L"--", diskTotal_ > 0.1 ? (float)(diskUsed_ / diskTotal_) : -1.0f, 5};
         // Reading order: CPU, NET UP / RAM, NET DOWN / GPU, DISK.
         static const int order[6] = {0, 3, 1, 4, 2, 5};
-        const float cw = (kPageW - 48 - 9 - 12) / 2.0f;
+        // Two columns of three cards fill the content frame; label and value sit on the same lines in every
+        // card of a row (cards without a meter keep the meter's space empty).
+        const float gapX = 8, gapY = 9, ch = 42;
+        const float cw = (kContentR - kPadL - gapX) / 2.0f;
         for (int i = 0; i < 6; i++) {
             const Card& k = cards[order[i]];
-            const float l = 24 + (i % 2) * (cw + 9), t = 22 + (i / 2) * 44, r = l + cw, bt = t + 38;
-            p.Fill(l, t, r, bt, 9, kTile);
+            const float l = kPadL + (i % 2) * (cw + gapX), t = kPadT + (i / 2) * (ch + gapY), r = l + cw, bt = t + ch;
+            p.Fill(l, t, r, bt, kCardRadius, kTile);
             D2D1_COLOR_F tint = k.frac >= 0.90f ? kRed : k.frac >= 0.75f ? kAmber : kAccent;
-            Glyph(p, k.glyph, l + 16, t + 19, tint);
-            p.Text(k.label, l + 30, t + 2, r - 9, t + 15, 11, kMuted);
-            p.Text(k.value, l + 30, t + 15, r - 9, k.frac >= 0 ? t + 31 : bt - 4, 13.5f, kFg, TF_Ellipsis, 600);
+            Glyph(p, k.glyph, l + 16, t + ch / 2, tint);
+            p.Text(k.label, l + 30, t + 4, r - 10, t + 18, 11, kMuted);
+            p.Text(k.value, l + 30, t + 16, r - 10, t + 32, 13.5f, kFg, TF_Ellipsis, 600);
             if (k.frac >= 0) {
-                p.Fill(l + 30, bt - 6, r - 9, bt - 3.5f, 1.25f, kHairline);
-                const float w = (r - 9 - l - 30) * std::min(k.frac, 1.0f);
-                if (w > 0.5f) p.Fill(l + 30, bt - 6, l + 30 + w, bt - 3.5f, 1.25f, tint);
+                p.Fill(l + 30, bt - 8, r - 10, bt - 5.5f, 1.25f, kHairline);
+                const float w = (r - 10 - l - 30) * std::min(k.frac, 1.0f);
+                if (w > 0.5f) p.Fill(l + 30, bt - 8, l + 30 + w, bt - 5.5f, 1.25f, tint);
             }
         }
     }
@@ -3956,19 +4229,19 @@ public:
         const float dim = have && age > 3600 ? 0.55f : 1.0f;
         std::wstring place = !city_.empty() ? city_ : (have ? data_.area : L"");
         if (!have) place = fetching_ ? L"Locating..." : (fails_ ? L"Offline" : L"");
-        p.Text(place, 26, 24, 188, 44, 11, kMuted, TF_Ellipsis);
+        p.Text(place, kPadL, kPadT, 182, kPadT + 16, 11, kMuted, TF_Ellipsis);
         wchar_t t[16];
         if (have) swprintf_s(t, L"%d\u00B0", data_.temp); else wcscpy_s(t, L"--");
-        if (have) WeatherIcon(p, WeatherKind(data_.code), 48, 78, 44, dim);
-        p.Text(t, 80, 46, 190, 110, 42, kFg, 0, 700);
+        if (have) WeatherIcon(p, WeatherKind(data_.code), 46, 74, 44, dim);
+        p.Text(t, 78, 42, 182, 106, 42, kFg, 0, 700);  // Centred on the icon's line.
         if (have) {
             std::wstring d = data_.desc;
             if (age > 3600) { wchar_t a[32]; swprintf_s(a, L" (%llu h old)", age / 3600); d += a; }
             const size_t n = d.size();
             const float sz = n > 58 ? 9.8f : n > 44 ? 10.5f : n > 32 ? 11.5f : n > 22 ? 12.5f : 13.5f;
-            p.Text(d, 26, 118, 188, 162, sz, kFg, TF_Wrap, 600);
+            p.Text(d, kPadL, 114, 182, kContentB, sz, kFg, TF_Wrap, 600);
         }
-        p.Line(200, 34, 200, 150, 1, kHairline);
+        p.Line(195, kPadT + 8, 195, kContentB - 8, 1, kHairline);
         wchar_t wind[40] = L"--", feels[16] = L"--", hum[16] = L"--";
         if (have) {
             swprintf_s(wind, L"%d %ls %ls", data_.wind, data_.fahrenheit ? L"mph" : L"km/h", WindArrow(data_.dir));
@@ -3977,14 +4250,16 @@ public:
         }
         const wchar_t* labels[3] = {L"Wind", L"Feels like", L"Humidity"};
         const wchar_t* values[3] = {wind, feels, hum};
+        // Three tiles on the hardware page's rhythm (42 high, 9 apart), filling the frame's height.
+        const float tl = 208, tr = kContentR, gx = tl + 15;  // gx: the glyphs' centre line.
         for (int i = 0; i < 3; i++) {
-            const float top = 25 + i * 47;
-            p.Fill(214, top, 358, top + 40, 10, kTile, dim);
-            if (i == 0) { p.Line(222, top + 15, 235, top + 15, 1.4f, kAccent, dim); p.Line(222, top + 20, 232, top + 20, 1.4f, kAccent, dim); p.Line(222, top + 25, 236, top + 25, 1.4f, kAccent, dim); }
-            else if (i == 1) { p.Line(229, top + 12, 229, top + 24, 1.6f, kAccent, dim); p.Dot(229, top + 27, 3, kAccent, dim); }
-            else { p.Dot(229, top + 24, 4, kAccent, dim); p.Line(229, top + 12, 225.5f, top + 21, 1.4f, kAccent, dim); p.Line(229, top + 12, 232.5f, top + 21, 1.4f, kAccent, dim); }
-            p.Text(labels[i], 244, top + 3, 354, top + 19, 11, kMuted, TF_Ellipsis);
-            p.Text(values[i], 244, top + 18, 354, top + 37, 13.5f, kFg, TF_Ellipsis, 600);
+            const float top = kPadT + i * 51, y = top + 1;  // y: glyph rows, drawn for a 40-high tile, centred in 42.
+            p.Fill(tl, top, tr, top + 42, kCardRadius, kTile, dim);
+            if (i == 0) { p.Line(gx - 7, y + 15, gx + 6, y + 15, 1.4f, kAccent, dim); p.Line(gx - 7, y + 20, gx + 3, y + 20, 1.4f, kAccent, dim); p.Line(gx - 7, y + 25, gx + 7, y + 25, 1.4f, kAccent, dim); }
+            else if (i == 1) { p.Line(gx, y + 12, gx, y + 24, 1.6f, kAccent, dim); p.Dot(gx, y + 27, 3, kAccent, dim); }
+            else { p.Dot(gx, y + 24, 4, kAccent, dim); p.Line(gx, y + 12, gx - 3.5f, y + 21, 1.4f, kAccent, dim); p.Line(gx, y + 12, gx + 3.5f, y + 21, 1.4f, kAccent, dim); }
+            p.Text(labels[i], tl + 30, top + 5, tr - 6, top + 20, 11, kMuted, TF_Ellipsis);
+            p.Text(values[i], tl + 30, top + 19, tr - 6, top + 37, 13.5f, kFg, TF_Ellipsis, 600);
         }
     }
 protected:
@@ -4127,12 +4402,14 @@ public:
     const wchar_t* Id() const override { return L"page-timer"; }
     int DashboardOrder() const override { return 50; }
     int PillPriority() const override { return active_ || finished_ ? 50 : 0; }
+    TimerModule() { hoverFades_ = true; }
     Size2 Measure(View v) override { return v == View::Pill ? Size2{180.0f, kNotchH} : Size2{kPageW, kPageH}; }
     void OnVisibility(View v, bool shown) override {
         if (v == View::Alert) return;
         vis_[v == View::Pill ? 0 : 1] = shown;
         shown_ = vis_[1];
         hover_ = down_ = 0;
+        ResetHover();
         Arm();
     }
     void Draw(const DrawCtx& c) override {
@@ -4152,24 +4429,28 @@ public:
         }
         Pg p(c);
         hits_.clear();
-        p.Ring(86, 92, 44, 5, kTileHover);
-        DrawArcFrac(p, 86, 92, 44, frac, 5, col);
-        p.Text(active_ || finished_ ? tm : L"Ready", 46, 72, 126, 112, 18, kFg, TF_Center, 600);
-        if (!running_ && active_) p.Text(L"Paused", 46, 108, 126, 124, 10, kMuted, TF_Center);
+        // The ring centred in the left column (24..156) and on the page's middle line.
+        const float rx = 90, ry = kPageH / 2;
+        p.Ring(rx, ry, 44, 5, kTileHover);
+        DrawArcFrac(p, rx, ry, 44, frac, 5, col);
+        p.Text(active_ || finished_ ? tm : L"Ready", rx - 40, ry - 20, rx + 40, ry + 20, 18, kFg, TF_Center, 600);
+        if (!running_ && active_) p.Text(L"Paused", rx - 40, ry + 16, rx + 40, ry + 32, 10, kMuted, TF_Center);
         const wchar_t* label = finished_ ? (isBreak_ ? L"Break Complete" : L"Focus Complete") : active_ ? (isBreak_ ? L"Break Timer" : L"Focus Timer") : L"Focus Timer";
-        p.Text(label, 160, 26, 350, 48, 13.5f, finished_ ? kRed : kFg, TF_Ellipsis, 600);
+        const float bl = 172, br = kContentR, bh = 28;
+        p.Text(label, bl, kPadT + 2, br, kPadT + 24, 13.5f, finished_ ? kRed : kFg, TF_Ellipsis, 600);
         auto button = [&](int id, const wchar_t* text, float t) {
-            p.Fill(160, t, 340, t + 28, 8, hover_ == id ? kTileHover : kTile);
-            p.Text(text, 160, t, 340, t + 28, 12, kFg, TF_Center, 600);
-            Hit(160, t, 340, t + 28, id);
+            p.Fill(bl, t, br, t + bh, bh / 2, MixColor(kTile, kTileHover, HoverAmt(id, c.now)));  // Full pill.
+            p.Text(text, bl, t, br, t + bh, 12, kFg, TF_Center, 600);
+            Hit(bl, t, br, t + bh, id);
         };
+        // Fixed rows: Pause and Stop take the first two slots, so nothing moves under the pointer but the label.
         if (active_) {
-            button(4, running_ ? L"Pause" : L"Resume", 66);
-            button(5, L"Stop", 102);
+            button(4, running_ ? L"Pause" : L"Resume", 56);
+            button(5, L"Stop", 92);
         } else {
             button(1, L"25 min focus", 56);
-            button(2, L"50 min focus", 90);
-            button(3, L"5 min break", 124);
+            button(2, L"50 min focus", 92);
+            button(3, L"5 min break", 128);
         }
     }
 protected:
@@ -5039,10 +5320,22 @@ public:
             p.Fill(358, ty, 360, ty + th, 1, kFg, 0.35f);
         }
         DrawChoice(c);
-        if (g_dropActive) p.Outline(3, 3, 377, 181, 14, 1.5f, kAccent, 0.8f);
+        // Drag feedback: the accent outline fades in while a drag is over the bar, out when it leaves.
+        glowT_ = AmStep(glow_, c.now, glowT_);
+        const float glow = std::clamp(glow_.x, 0.0f, 1.0f);
+        if (glow > 0.01f) p.Outline(3, 3, 377, 181, 14, 1.5f, kAccent, 0.8f * glow);
     }
 
-    bool Animating(View v) const override { return v == View::Dashboard && !choice_.Settled(); }
+    bool Animating(View v) const override { return v == View::Dashboard && (!choice_.Settled() || !glow_.Settled()); }
+
+    // A drag entered or left the bar or the island (ShelfDropTarget).
+    void DropChanged(bool active) {
+        const float to = active ? 1.0f : 0.0f;
+        if (glow_.target == to) return;
+        if (glow_.Settled()) glowT_ = QpcSeconds();
+        AmAim(glow_, to, kAmQuickK, kAmQuickC);
+        if (sv_) { sv_->WakeAnimation(); sv_->Invalidate(); }
+    }
 
     // After a drop: the card asks keep or send, for the dropped rows the phone can take. Keep is the default.
     void OfferPhone() {
@@ -5098,6 +5391,7 @@ protected:
         g_shelfChoiceOpen = false;
         choiceUntil_ = 0;
         choice_.Snap(0);
+        glow_.Snap(g_dropActive ? 1.0f : 0.0f);
         ArmTimer();
         for (ShelfItem& it : items_) {  // Keep the small CPU pixels as the cache; drop the GPU copies.
             if (it.icon) it.icon->bmp.Reset();
@@ -5224,8 +5518,8 @@ private:
     }
 
     void ShowChoice(bool on) {
-        choice_.Aim(on ? 1.0f : 0.0f, on ? kSpringExpandK : kSpringCollapseK, on ? kSpringExpandC : kSpringCollapseC);
-        choiceT_ = QpcSeconds();
+        if (choice_.Settled()) choiceT_ = QpcSeconds();  // Moving again: no stale step. Mid-way: keep the clock.
+        AmAim(choice_, on ? 1.0f : 0.0f, kAmMoveK, kAmMoveC);  // The MOVE spring, both ways, retargeted.
         if (sv_) { sv_->WakeAnimation(); sv_->Invalidate(); }
     }
 
@@ -5251,18 +5545,13 @@ private:
 
     // The drop card: rises over the bottom rows, dark and flat like the island.
     void DrawChoice(const DrawCtx& c) {
-        if (!choice_.Settled()) {
-            double dt = c.now - choiceT_;
-            if (dt > 0.05) dt = 0.05;
-            if (dt > 0) choice_.Step(dt);
-        }
-        choiceT_ = c.now;
+        choiceT_ = AmStep(choice_, c.now, choiceT_);
         const float a = std::clamp(choice_.x, 0.0f, 1.0f);
         if (a <= 0.01f) return;
         DrawCtx cc = c;
         cc.alpha *= a;
         Pg q(cc);
-        const float dy = (1.0f - choice_.x) * 22.0f;  // Overshoot shows as a small lift
+        const float dy = (1.0f - choice_.x) * kDropDip;  // Rises the spec's drop distance; overshoot shows as a small lift
         const float t = 116 + dy, b = 174 + dy;
         q.Fill(22, t, 358, b, 13, kTile);  // Solid: it covers the list under it.
         q.Outline(22.5f, t + 0.5f, 357.5f, b - 0.5f, 13, 1, kHairline);
@@ -5685,6 +5974,8 @@ private:
     ULONGLONG choiceUntil_ = 0;
     Spring choice_;                  // The card: 0 gone, 1 up.
     double choiceT_ = 0;
+    Spring glow_;                    // Drop outline: 0 none, 1 a drag is over the bar.
+    double glowT_ = 0;
 };
 
 ShelfPage g_shelf;
@@ -5713,6 +6004,7 @@ public:
             g_dropActive = true;
             g_dropLeft = 0;
             SetTimer(g_hwnd, kDropTimer, 120, nullptr);  // A passing drag does not flash the island open
+            g_shelf.DropChanged(true);
             IslandRepaint();
         }
         return S_OK;
@@ -5746,6 +6038,7 @@ private:
         g_dropActive = false;
         g_dropLeft = GetTickCount64();
         KillTimer(g_hwnd, kDropTimer);
+        g_shelf.DropChanged(false);
         IslandRepaint();
     }
     Com<IDropTargetHelper> helper_;
@@ -5853,8 +6146,20 @@ void PlaceBar() {
     abd.rc.bottom = abd.rc.top + height;
     SHAppBarMessage(ABM_SETPOS, &abd);
     // Placement must never bring the bar back over a fullscreen app.
+    const bool show = !g_fullscreen && !IsWindowVisible(g_hwnd);
     SetWindowPos(g_hwnd, HWND_TOPMOST, abd.rc.left, abd.rc.top, abd.rc.right - abd.rc.left,
-                 abd.rc.bottom - abd.rc.top, SWP_NOACTIVATE | (g_fullscreen ? 0 : SWP_SHOWWINDOW));
+                 abd.rc.bottom - abd.rc.top, SWP_NOACTIVATE);
+    if (show) {
+        // Draw first, then show: a layered window keeps what it was last given, so showing it before the
+        // new frame would flash the bar as it was when it hid (another app's title, a stale tray). At start
+        // (no island yet, so its width is unknown) there is nothing drawn to flash: the first paint follows.
+        if (g_isHwnd) {
+            ReadForeground();
+            InvalidateAll();
+            Paint();
+        }
+        ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    }
     IslandMoved();
 }
 
@@ -5924,7 +6229,7 @@ void UpdateFullscreen() {
         ShowWindow(g_hwnd, SW_HIDE);
         // Forget the pointer and a half-open island, so it does not come back expanded.
         g_tracking = false;
-        g_hoverId = H_none;
+        ResetHover();
         IslandReset();
         g_clock.Sleep();
         g_lastFrame = 0;
@@ -5945,7 +6250,7 @@ void SetHidden(bool hide) {
     if (hide) {
         ShowWindow(g_hwnd, SW_HIDE);
         g_tracking = false;
-        g_hoverId = H_none;
+        ResetHover();
         IslandReset();
         g_clock.Sleep();
         g_lastFrame = 0;
@@ -6063,6 +6368,33 @@ bool IsQuickSettingsWindow(HWND hwnd) {
     return !wcscmp(cls, L"ControlCenterWindow");
 }
 
+// ---- The drop into place (ROUND1 shared motion: open curve) ----
+// A panel opens kDropDip above its place and drops into it on the shared open curve (anim.inc:
+// kOpenMs, EaseOpen). Windows closes it at once (no client area animation in its host), which is
+// already the fastest exit.
+
+ULONGLONG g_dropStart = 0;     // When the running drop began; 0: none (the panel is in place).
+ULONGLONG g_dropSeenTick = 0;  // g_panelOpenTick when last placed: a change means an open (or a refocus).
+RECT g_panelBoxSeen[3] = {};   // The clip last seen for each part, to place the panel before it opens.
+
+// The part of the drop still to go (1 at the start, 0 in place). A drop starts on the first
+// placement after an open: a refocus during a drop keeps it running, and a refocus of a panel
+// already in place starts none (no jump up).
+float PanelDropLeft(ULONGLONG now, bool inPlace) {
+    if (g_panelOpenTick != g_dropSeenTick) {
+        g_dropSeenTick = g_panelOpenTick;
+        const bool running = g_dropStart && now - g_dropStart < (ULONGLONG)kOpenMs;
+        if (!running) g_dropStart = inPlace ? 0 : now;
+    }
+    if (!g_dropStart) return 0.0f;
+    const ULONGLONG elapsed = now - g_dropStart;
+    if (elapsed >= (ULONGLONG)kOpenMs) {
+        g_dropStart = 0;
+        return 0.0f;
+    }
+    return 1.0f - EaseOpen((float)elapsed / kOpenMs);
+}
+
 // The bar opened one part (the bell's notifications or the island's calendar) a moment ago, so the
 // panel host now taking focus is that part, to hang from the bar.
 bool BarPanelOpenWanted() {
@@ -6085,7 +6417,7 @@ void SaveNativePanelRect(HWND hwnd) {
     const int slack = (int)(64.0f * Scale());
     if (r.bottom < mi.rcWork.bottom - slack || r.bottom > mi.rcMonitor.bottom + slack) {
         const int w = r.right - r.left, h = r.bottom - r.top;
-        r.right = mi.rcMonitor.right;
+        r.right = mi.rcWork.right;  // Where panel-split parks it on close: one native place, not two.
         r.left = r.right - w;
         r.bottom = mi.rcWork.bottom;
         r.top = r.bottom - h;
@@ -6152,21 +6484,19 @@ void PlacePanel(HWND hwnd) {
         x = mi.rcMonitor.right - box.right;
     }
     if (anchored && !IsQuickSettingsWindow(hwnd) && g_panelMode < 3) {
-        g_regionTop[g_panelMode] = box.top;
+        g_panelBoxSeen[g_panelMode] = box;  // Its width too: the closed panel's clip is the native one.
     }
 
-    int y = bar.bottom + (int)(kPanelGap * s + 0.5f) - box.top;
-    const ULONGLONG elapsed = now - g_panelOpenTick;
-    if (elapsed < kPanelDropMs) {
-        const float t = 1.0f - (float)elapsed / kPanelDropMs;
-        y -= (int)(kPanelDrop * s * t * t * t);
-    }
     // The drop (10) is taller than the gap (8), so it used to lift Quick Settings' top above the
     // work area, under the bar. Quick Settings sizes its content and clip to the room it has, so
     // that is the likely cause of its cut-off tiles. Its top now never goes above the bar's bottom.
-    if (IsQuickSettingsWindow(hwnd) && y + box.top < mi.rcWork.top) {
-        y = mi.rcWork.top - box.top;
-    }
+    const bool quick = IsQuickSettingsWindow(hwnd);
+    auto clampTop = [&](int top) {
+        return quick && top + box.top < mi.rcWork.top ? (int)mi.rcWork.top - box.top : top;
+    };
+    const int yFinal = clampTop(bar.bottom + (int)(kPanelGap * s + 0.5f) - box.top);
+    const float dropLeft = PanelDropLeft(now, x == r.left && yFinal == r.top);
+    const int y = clampTop(yFinal - (int)lroundf(kPanelDrop * s * dropLeft));
     if (x != r.left || y != r.top) {
         SaveNativePanelRect(hwnd);
         SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
@@ -6179,7 +6509,7 @@ ULONGLONG g_panelDeadline = 0;  // The follow timer never runs past this (a Win+
 
 void FollowPanel() {
     g_panelDeadline = GetTickCount64() + 5000;
-    g_panelTicks = 26;
+    g_panelTicks = 26;  // About 410 ms: the drop (260) and the clip settling. Stops by itself.
     SetTimer(g_hwnd, kPanelTimer, 16, nullptr);
 }
 
@@ -6202,7 +6532,10 @@ void SendPanelMode(WPARAM mode) {
 bool g_reopenClosing = false;       // Waiting for the notification panel to lose focus.
 bool g_quickReopenClosing = false;  // Waiting for Quick Settings to lose focus.
 
+// panel-split parks the closed panel at its native place, except for this close: the bar reopens it
+// at once. The tick tells it so (one close per tick); any other close, however soon, parks.
 void StartPanelReopen() {
+    SetPropW(g_hwnd, L"TopBarPanelReopenTick", reinterpret_cast<HANDLE>((UINT_PTR)GetTickCount()));
     g_reopenStage = 0;
     g_reopenTries = 15;
     g_reopenClosing = true;
@@ -6255,8 +6588,8 @@ void StepPanelFollow() {
         // so reopen once, now that it can be set beforehand.
         g_panelCold = false;
         g_panelResend = 0;
+        StartPanelReopen();  // First: it tells panel-split this close is the bar's own.
         SendWinKey('N');  // The clip comes just after the focus, so hiding lasts until the reopen below.
-        StartPanelReopen();
         KillTimer(g_hwnd, kPanelTimer);
         return;
     }
@@ -6287,8 +6620,8 @@ void TogglePanel(WPARAM mode) {
     if (mode != kPanelNative) g_panelClaimTick = GetTickCount64();
     if (open) {
         // Windows sizes the panel's clip region as it opens, so changing parts means reopening.
+        StartPanelReopen();  // First: it tells panel-split this close is the bar's own.
         SendWinKey('N');
-        StartPanelReopen();
         return;
     }
     g_panelCold = !g_notificationPanel || !IsWindow(g_notificationPanel);
@@ -6296,25 +6629,39 @@ void TogglePanel(WPARAM mode) {
     if (g_panelCold) SetPropW(g_hwnd, L"TopBarPanelHideTick", reinterpret_cast<HANDLE>((UINT_PTR)GetTickCount()));
     else RemovePropW(g_hwnd, L"TopBarPanelHideTick");  // The reopen, or any warm open, is the one to show.
     g_panelResend = 6;
-    SendPanelMode(mode);
-    // This panel opens wherever it was left, so put it in place first. The clip only updates
-    // once it opens, so use its top from the last time this mode was shown.
-    if (mode != kPanelNative && g_notificationPanel && IsWindow(g_notificationPanel) && g_regionTop[mode]) {
-        RECT box, bar, r;
-        const int kind = GetWindowRgnBox(g_notificationPanel, &box);
-        if (kind != ERROR && kind != NULLREGION) {
-            GetWindowRect(g_hwnd, &bar);
-            GetWindowRect(g_notificationPanel, &r);
-            const float s = Scale();
-            MONITORINFO mi{sizeof(mi)};
-            GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
-            const int x = AnchoredPanelX(g_notificationPanel, box, mi, s);
-            const int y = bar.bottom + (int)(kPanelGap * s + 0.5f) - g_regionTop[mode] - (int)(kPanelDrop * s);
-            SaveNativePanelRect(g_notificationPanel);
-            SetWindowPos(g_notificationPanel, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            g_panelOpenTick = GetTickCount64();
-        }
+    // The bar's own close (if any) is over: no later close is one to keep for a reopen.
+    RemovePropW(g_hwnd, L"TopBarPanelReopenTick");
+    // A slow host start can outlast the click's anchor prop; panel-split places a first open by it.
+    if (GetTickCount64() - g_anchorTick < (ULONGLONG)kPanelAnchorMs) {
+        SetPropW(g_hwnd, L"TopBarAnchorTick", reinterpret_cast<HANDLE>((UINT_PTR)GetTickCount()));
     }
+    // The bell's panel ends where the bell's bubble ends. panel-split reads this to place a first open
+    // of the part itself (no clip seen yet for the bar to place it by beforehand).
+    if (mode == kPanelNotifications) {
+        constexpr float kBellToBubbleEdge = kItem / 2.0f + kItemPad + kBubblePad;
+        SetPropW(g_hwnd, L"TopBarPanelRight",
+                 reinterpret_cast<HANDLE>((INT_PTR)(g_anchorX + (int)(kBellToBubbleEdge * Scale() + 0.5f))));
+    } else {
+        RemovePropW(g_hwnd, L"TopBarPanelRight");
+    }
+    SendPanelMode(mode);
+    // This panel opens wherever it was left (panel-split parks it at the native place on close), so
+    // put it in place first, lifted for the drop, while it is still closed. Its clip only updates once
+    // it opens, and the closed one is the native layout's, so use this part's clip from its last open.
+    if (mode != kPanelNative && mode < 3 && g_notificationPanel && IsWindow(g_notificationPanel) &&
+        g_panelBoxSeen[mode].bottom > g_panelBoxSeen[mode].top) {
+        const RECT box = g_panelBoxSeen[mode];
+        RECT bar;
+        GetWindowRect(g_hwnd, &bar);
+        const float s = Scale();
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+        const int x = AnchoredPanelX(g_notificationPanel, box, mi, s);
+        const int y = bar.bottom + (int)(kPanelGap * s + 0.5f) - box.top - (int)lroundf(kPanelDrop * s);
+        SaveNativePanelRect(g_notificationPanel);
+        SetWindowPos(g_notificationPanel, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    g_panelOpenTick = GetTickCount64();  // A new open: its drop starts when it is first placed.
     SendWinKey('N');
     FollowPanel();
 }
@@ -6578,6 +6925,8 @@ void OnForegroundForPanels(HWND hwnd) {
 
 
 #line 1 "bar/tray.inc"
+RECT HitRectById(int id);  // window.inc: a hit's rect, a little larger, for repainting just it.
+
 // A tray icon's identity is its GUID if it has one, otherwise its window and id.
 TrayIcon* FindTrayIcon(const BarTrayMessage& m, HWND hwnd) {
     const bool hasGuid = (m.flags & NIF_GUID) != 0;
@@ -6606,7 +6955,8 @@ void OnTrayMessage(const BarTrayMessage& m) {
     }
     HWND hwnd = reinterpret_cast<HWND>((UINT_PTR)m.hwnd);
     TrayIcon* icon = FindTrayIcon(m, hwnd);
-    bool drawn = true;  // A tooltip or callback update changes nothing on screen: no repaint for it.
+    bool drawn = true;   // A tooltip or callback update changes nothing on screen: no repaint for it.
+    bool moved = true;   // Icons came, went, showed or hid: the bubble reflows. Otherwise only one image changed.
     if (m.message == NIM_DELETE) {
         if (icon) {
             delete icon->pix;
@@ -6622,6 +6972,7 @@ void OnTrayMessage(const BarTrayMessage& m) {
             icon->uid = ++g_trayUid;
         } else {
             drawn = false;
+            moved = false;
         }
         if (hwnd) {
             icon->hwnd = hwnd;
@@ -6640,11 +6991,12 @@ void OnTrayMessage(const BarTrayMessage& m) {
         }
         if ((m.flags & NIF_STATE) && (m.stateMask & NIS_HIDDEN)) {
             const bool hidden = (m.state & NIS_HIDDEN) != 0;
-            if (hidden != icon->hidden) drawn = true;
+            if (hidden != icon->hidden) drawn = moved = true;
             icon->hidden = hidden;
         }
         if ((m.flags & NIF_ICON) && m.icon) {
             if (Pixmap* bitmap = PixmapFromIcon(reinterpret_cast<HICON>((UINT_PTR)m.icon))) {
+                if (!icon->pix) moved = true;  // Icons without an image take no slot until they get one.
                 delete icon->pix;
                 icon->pix = bitmap;
                 drawn = true;
@@ -6653,9 +7005,15 @@ void OnTrayMessage(const BarTrayMessage& m) {
     } else {
         return;
     }
+    const int uid = icon && m.message != NIM_DELETE ? icon->uid : 0;
     const size_t before = g_tray.size();
     RemoveDeadTrayIcons();
-    if (drawn || g_tray.size() != before) InvalidateAll();
+    if (g_tray.size() != before) moved = true;
+    if (!drawn && !moved) return;
+    // An app that animates its icon (a spinner, a meter) repaints just that slot, not the whole bar.
+    const RECT slot = uid ? HitRectById(H_trayBase + uid) : RECT{};
+    if (!moved && slot.right > slot.left) Invalidate(slot);
+    else InvalidateAll();
 }
 
 // Passes a click to the app in the form it asked for, as the taskbar would.
@@ -6815,6 +7173,16 @@ Spring g_isW, g_isH;    // Body size, pixels.
 Spring g_mix;           // Cross-fade between g_viewPrev and g_viewCur.
 ViewSel g_viewCur, g_viewPrev;
 Size2 g_curSize{}, g_prevSize{};  // Measure() of each, taken when state changes.
+float g_prevFade = 1.0f;  // Alpha g_viewPrev had when g_viewCur took over: it fades from there, never pops back to 1.
+Spring g_dotPos;          // The page dots' highlight, in page units: it slides between dots.
+double g_dotAt = 0;       // QPC of its last step; 0 when settled.
+int g_dotCount = 0;
+bool g_isHover = false;   // The pointer is over the island window.
+bool g_hoverGrown = false;  // The collapsed pill is enlarged for the pointer (last IslandRecompute).
+// Hover: the collapsed pill grows a little on the QUICK spring before the dwell expands it.
+constexpr float kHoverGrowW = 8.0f, kHoverGrowH = 2.0f;  // DIP
+// Expanded corners: the theme's panel radius.
+constexpr float kIslandRadiusOpen = 14.0f;
 double g_frameDt = 0;
 bool g_isInit = false;
 bool g_expanded = false;   // Hover (after the dwell) or pinned.
@@ -6836,7 +7204,7 @@ int g_isCropX = 0;
 struct ModuleTimer { IModule* m; std::function<void()> fn; };
 std::vector<ModuleTimer> g_moduleTimers;
 
-float Clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+// Clamp01: module.inc.
 
 std::vector<IModule*> g_lastDashes;  // The page list as of the last IslandRecompute.
 
@@ -6876,7 +7244,9 @@ void AimIfChanged(Spring& sp, float target, float k, float c) {
 }
 
 bool IslandSettled() {
-    return g_isW.Settled() && g_isH.Settled() && g_mix.Settled() && g_cover.Settled();
+    // The dots step in IslandPaint, which does not run while hidden: they never hold the frame clock then.
+    const bool dots = g_dotPos.Settled() || g_fullscreen || g_hidden || !g_isInit;
+    return g_isW.Settled() && g_isH.Settled() && g_mix.Settled() && g_cover.Settled() && dots;
 }
 
 // Derives everything from the inputs: alerts, hover, tab, panel. Called when an input changes, never per frame.
@@ -6905,36 +7275,70 @@ void IslandRecompute() {
 
     const float s = Scale();
     const Size2 size = want.m->Measure(want.v);
-    const float tw = std::min(std::max(size.w, 40.0f), kIslandMaxW) * s;
-    const float th = std::min(std::max(size.h, 20.0f), kIslandMaxH) * s;
+    // Hover: only the plain collapsed pill grows (alert cards size themselves for hover).
+    const bool hoverGrow = g_isHover && state == IState::Collapsed && !g_covered && !g_fullscreen;
+    const float tw = roundf((std::min(std::max(size.w, 40.0f), kIslandMaxW) + (hoverGrow ? kHoverGrowW : 0.0f)) * s);
+    const float th = roundf((std::min(std::max(size.h, 20.0f), kIslandMaxH) + (hoverGrow ? kHoverGrowH : 0.0f)) * s);
 
+    const bool firstInit = !g_isInit;
     if (!g_isInit) {
         g_isInit = true;
-        g_isW.eps = g_isH.eps = 0.25f;  // Pixels.
-        g_isW.epsV = g_isH.epsV = 5.0f;
+        g_isW.Pixels();  // Settle at kSettlePx / kSettlePxV (anim.inc).
+        g_isH.Pixels();
+        g_mix.eps = g_cover.eps = kIslEpsUnit;
+        g_dotPos.eps = 0.01f;  // A tenth of a pixel at 9 DIP per dot.
         g_isW.Snap(tw);
         g_isH.Snap(th);
         g_mix.Snap(1.0f);
+        g_prevFade = 1.0f;
         g_viewCur = want;
         g_curSize = size;
         g_viewPrev = ViewSel{};
     } else {
-        AimIfChanged(g_isW, tw, tw > g_isW.x ? kSpringExpandK : kSpringCollapseK, tw > g_isW.x ? kSpringExpandC : kSpringCollapseC);
-        AimIfChanged(g_isH, th, th > g_isH.x ? kSpringExpandK : kSpringCollapseK, th > g_isH.x ? kSpringExpandC : kSpringCollapseC);
+        // One spring for both ways: an interrupted open or close retargets from where it is, with its speed.
+        // Only a hover-only change takes the QUICK one.
+        const bool quick = hoverGrow != g_hoverGrown && state == g_isState && want == g_viewCur;
+        AimIfChanged(g_isW, tw, quick ? kIslQuickK : kIslMoveK, quick ? kIslQuickC : kIslMoveC);
+        AimIfChanged(g_isH, th, quick ? kIslQuickK : kIslMoveK, quick ? kIslQuickC : kIslMoveC);
         if (want != g_viewCur) {
+            // Cross-fade that retargets: each view leaves from the alpha it has now.
+            const float m = Clamp01(g_mix.x);
+            const float curA = m, prevA = (1.0f - m) * g_prevFade;
             if (g_viewCur.m) g_viewCur.m->OnVisibility(g_viewCur.v, false);
-            g_viewPrev = g_viewCur;
-            g_prevSize = g_curSize;
-            g_viewCur = want;
-            g_mix.x = 0;
-            g_mix.v = 0;
-            g_mix.Aim(1.0f, 250.0f, 31.0f);
+            if (want == g_viewPrev && prevA > 0.01f) {  // Reversed mid-way: swap back, no restart.
+                std::swap(g_viewCur, g_viewPrev);
+                g_prevSize = g_curSize;
+                g_mix.x = prevA;
+                g_mix.v = -g_mix.v * g_prevFade;
+                g_prevFade = prevA < 0.99f ? std::min(1.0f, curA / (1.0f - prevA)) : 1.0f;
+            } else {
+                if (!(g_viewPrev.m && prevA > curA)) {  // The more visible of the two is the one that fades out.
+                    g_viewPrev = g_viewCur;
+                    g_prevSize = g_curSize;
+                    g_prevFade = curA;
+                } else {
+                    g_prevFade = prevA;
+                }
+                g_viewCur = want;
+                g_mix.x = 0;
+                g_mix.v = 0;
+            }
+            g_mix.Aim(1.0f, kIslMoveK, kIslMoveC);
             if (want.m) want.m->OnVisibility(want.v, true);
         }
     }
+    const IState oldState = g_isState;
+    g_hoverGrown = hoverGrow;
     g_curSize = size;
     g_isState = state;
-    AimIfChanged(g_cover, (g_covered && state != IState::Expanded) ? 1.0f : 0.0f, 900.0f, 60.0f);  // About 80 ms.
+    AimIfChanged(g_cover, (g_covered && state != IState::Expanded) ? 1.0f : 0.0f, kIslQuickK, kIslQuickC);
+
+    // The page dots follow the tab; a new page count (or a fresh start) puts them in place.
+    const int dotCount = state == IState::Expanded ? (int)dashes.size() : g_dotCount;
+    if (firstInit || dotCount != g_dotCount || (state == IState::Expanded && oldState != IState::Expanded)) g_dotPos.Snap((float)g_tab);
+    else if (state == IState::Expanded) AimIfChanged(g_dotPos, (float)g_tab, kIslQuickK, kIslQuickC);
+    g_dotCount = dotCount;
+    if (!g_dotPos.Settled() && !g_clock.Active()) g_dotAt = 0;
 
     // Where the body will stand once settled, for the pointer tests.
     const float cx = (g_isMon.left + g_isMon.right) / 2.0f;
@@ -7002,6 +7406,9 @@ void IslandReset() {
         KillTimer(g_hwnd, kZoneTimer);
     }
     g_isInit = false;
+    g_isHover = g_hoverGrown = false;
+    g_dotPos.Snap(0.0f);
+    g_dotAt = 0;
     if (g_isHwnd) ShowWindow(g_isHwnd, SW_HIDE);
 }
 
@@ -7074,6 +7481,10 @@ Com<ID2D1PathGeometry> NotchGeometry(float L, float R, float B, float r, float r
 void IslandPaint() {
     if (!g_isDirty || !g_isHwnd) return;
     g_isDirty = false;
+    // The dots step first, before any early return: a failed or skipped paint must not keep them (and the
+    // frame clock) from settling. Real elapsed time, so how often this runs does not matter.
+    if (!g_dotPos.Settled()) g_dotPos.Step(IslStepDt(g_dotAt, QpcSeconds()));
+    else g_dotAt = 0;
     if (g_fullscreen || g_hidden || !g_isInit || !EnsureGfx()) return;
     PrepareText();
     g_isDirty = false;
@@ -7098,7 +7509,7 @@ void IslandPaint() {
     const float cx = stageW / 2.0f;
     const float L = cx - floorf(w / 2.0f), R = L + w, B = h;
     const float grow = Clamp01((h - kNotchH * s) / (40.0f * s));
-    const float r = std::min((kNotchRadius + (kNotchRadiusOpen - kNotchRadius) * grow) * s, std::min(w, h) / 2.0f);
+    const float r = std::min((kNotchRadius + (kIslandRadiusOpen - kNotchRadius) * grow) * s, std::min(w, h) / 2.0f);
     const int cl = std::max(0, (int)floorf(L - rs) - 1);
     const int cr = std::min(stageW, (int)ceilf(R + rs) + 1);
     const int cb = std::min(stageH, (int)ceilf(B) + 2);
@@ -7109,7 +7520,7 @@ void IslandPaint() {
     if (Com<ID2D1PathGeometry> body = NotchGeometry(L, R, B, r, rs, false)) rt->FillGeometry(body.Get(), brush);
     if (grow > 0.02f) {  // Faint edge once open, so a dark overlay stays apart from dark apps. Never along the top.
         if (Com<ID2D1PathGeometry> edge = NotchGeometry(L + 0.5f, R - 0.5f, B - 0.5f, r, rs, true)) {
-            D2D1_COLOR_F c = Rgb(255, 255, 255, 0x30);
+            D2D1_COLOR_F c = kHairline;  // The theme's hairline, white at ~10%.
             c.a *= grow;
             brush->SetColor(c);
             rt->DrawGeometry(edge.Get(), brush, 1.0f);
@@ -7124,23 +7535,33 @@ void IslandPaint() {
         const float vw = sz.w * s, vh = sz.h * s;
         const bool pages = v.v == View::Dashboard && g_viewCur.v == View::Dashboard && g_viewPrev.v == View::Dashboard;
         const float dx = pages ? slide * s : 0.0f;  // Page change: travel 34 px, in the direction of the scroll.
-        DrawCtx c{rt, brush, D2D1::RectF(cx - vw / 2.0f + dx, 0, cx + vw / 2.0f + dx, vh), alpha, s, now, g_frameDt, v.v};
+        // A pill sits centred in the little extra height of the hover grow; everything else hangs from the top.
+        const float dy = v.v == View::Pill ? std::min(std::max((h - vh) / 2.0f, 0.0f), kHoverGrowH * s / 2.0f) : 0.0f;
+        const float left = floorf(cx - vw / 2.0f + dx + 0.5f), top = floorf(dy + 0.5f);  // Whole pixels: crisp cards and text.
+        DrawCtx c{rt, brush, D2D1::RectF(left, top, left + vw, top + vh), alpha, s, now, g_frameDt, v.v};
         v.m->Draw(c);
-        if (v == g_viewCur) g_isView = D2D1::RectF(cx - vw / 2.0f, 0, cx + vw / 2.0f, vh);
+        if (v == g_viewCur) {
+            const float l0 = floorf(cx - vw / 2.0f + 0.5f);
+            g_isView = D2D1::RectF(l0, top, l0 + vw, top + vh);
+        }
     };
     const float mix = Clamp01(g_mix.x);
-    if (mix < 1.0f) drawView(g_viewPrev, g_prevSize, 1.0f - mix, -g_tabDir * 34.0f * mix);
+    const float prevAlpha = (1.0f - mix) * g_prevFade;
+    if (mix < 1.0f) drawView(g_viewPrev, g_prevSize, prevAlpha, -g_tabDir * 34.0f * mix);
     drawView(g_viewCur, g_curSize, mix, g_tabDir * 34.0f * (1.0f - mix));
-    if (g_viewCur.v == View::Dashboard) {
-        const int n = (int)Dashboards().size();
-        if (n > 1) {  // A column at the right edge, so rows and cards keep the bottom.
-            const float step = 9.0f * s, x = R - 10.0f * s, cyDots = B / 2.0f;
-            for (int i = 0; i < n; i++) {
-                D2D1_COLOR_F c = kFg;
-                c.a *= mix * (i == g_tab ? 0.9f : 0.22f);
-                brush->SetColor(c);
-                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, cyDots + (i - (n - 1) / 2.0f) * step), 2.5f * s, 2.5f * s), brush);
-            }
+    // Page dots: they stay put while pages change and fade only with the dashboard as a whole.
+    const float dotsA = std::min(1.0f, (g_viewCur.v == View::Dashboard ? mix : 0.0f) +
+                                           (g_viewPrev.m && g_viewPrev.v == View::Dashboard && mix < 1.0f ? prevAlpha : 0.0f));
+    if (dotsA > 0.01f && g_dotCount > 1) {  // A column at the right edge, so rows and cards keep the bottom.
+        const int n = g_dotCount;
+        const float step = 9.0f * s, x = R - 10.0f * s, cyDots = B / 2.0f;
+        const float at = g_dotPos.x;
+        for (int i = 0; i < n; i++) {
+            const float near1 = std::max(0.0f, 1.0f - fabsf(i - at));  // 1 on the highlight, sliding to the next dot.
+            D2D1_COLOR_F c = kFg;
+            c.a *= dotsA * (0.22f + 0.68f * near1);
+            brush->SetColor(c);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, cyDots + (i - (n - 1) / 2.0f) * step), 2.5f * s, 2.5f * s), brush);
         }
     }
     rt->PopAxisAlignedClip();
@@ -7179,6 +7600,10 @@ LRESULT CALLBACK IslandProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&t);
             }
+            if (!g_isHover) {  // Entering: the pill answers at once, before the dwell decides.
+                g_isHover = true;
+                if (g_isState == IState::Collapsed) IslandRecompute();
+            }
             // Event-driven while collapsed: the pixels of the notch start the dwell, nothing polls.
             // Not over a slider card: expanding would replace it with a dashboard under the pointer.
             if (!g_expanded && !g_covered && !g_dwelling && !g_fullscreen && !(g_isState == IState::Alert && AlertsHoldsHover())) {
@@ -7194,6 +7619,10 @@ LRESULT CALLBACK IslandProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(g_hwnd, kDwellTimer);
             }
             IslandPointer(PointerEvent::Leave, 0, false);
+            if (g_isHover) {
+                g_isHover = false;
+                if (g_hoverGrown) IslandRecompute();
+            }
             return 0;
         case WM_MOUSEWHEEL:
             if (g_expanded) {
@@ -7600,8 +8029,8 @@ public:
     void Draw(const DrawCtx& c) override;
     bool OnPointer(const PointerEvent& e, View v) override;
     void OnClickAlert() override;
-    // The slider's fill runs on its own spring; the frame clock runs only while it moves.
-    bool Animating(View v) const override { return v == View::Alert && IsLevel() && !fill_.Settled(); }
+    // The slider's fill and mute, and a card's press highlight, run on springs; the frame clock runs only while they move.
+    bool Animating(View v) const override { return v == View::Alert && !SpringsSettled(); }
     void OnSettings(const Settings&) override { pctLayout_.Reset(); }  // The font may have changed.
     void OnVisibility(View v, bool shown) override {
         if (v != View::Alert) return;
@@ -7640,6 +8069,14 @@ private:
     bool IsLevel() const { return hasCur_ && (cur_.kind == AK::Volume || cur_.kind == AK::Brightness); }
     void SetLevelAt(float x);
     void AimFill(int level);
+    bool SpringsSettled() const { return fill_.Settled() && mute_.Settled() && press_.Settled(); }
+    // Retargets one of the card's springs from where it is; restarts the step clock only after a rest.
+    void AimSpring(Spring& sp, float to, float k, float c) {
+        if (sp.target == to && sp.Settled()) return;
+        if (SpringsSettled()) springT_ = QpcSeconds();
+        AmAim(sp, to, k, c);
+        if (sv_) sv_->WakeAnimation();
+    }
     void Launch(const wchar_t* uri) { ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL); }
 
     Services* sv_ = nullptr;
@@ -7660,10 +8097,12 @@ private:
     float trackL_ = 0, trackR_ = 0;  // Slider track, pixels from the card's left edge.
     int levelFrom_ = -1;             // The reading before the one being shown, for the fill to start from.
     Spring fill_;                    // Fill fraction as drawn: springs to key presses, follows a drag at once.
-    double fillT_ = 0;               // QPC time of the last fill step.
+    Spring mute_;                    // 0 sound, 1 muted: the waves fade into the cross, the fill dims.
+    Spring press_;                   // Tap feedback on a card: 0 none, 1 pressed.
+    double springT_ = 0;             // QPC time of the last spring step.
     Com<IDWriteTextLayout> pctLayout_;  // The percent, laid out once per value at the hover size.
     int pctLevel_ = -1;
-    float pctSize_ = 0, pctScale_ = 0;
+    float pctSize_ = 0, pctScale_ = 0, pctBoxW_ = 0;
     bool mic_ = false, cam_ = false;
     std::wstring micApp_, camApp_;
     HPOWERNOTIFY powerA_ = nullptr, powerB_ = nullptr;
@@ -7688,6 +8127,7 @@ private:
 
 void AlertsModule::Present() {
     hovered_ = false;
+    press_.Snap(0);
     if (cur_.remaining <= 0) cur_.remaining = cur_.ms;
     sv_->ShowAlert(this, AlPriority(cur_.kind), 0);
     if (hwnd_) SetTimer(hwnd_, kAlTick, 100, nullptr);
@@ -7726,20 +8166,31 @@ void AlertsModule::Enqueue(AItem it) {
         case AK::Volume:
         case AK::Brightness:
             if (hasCur_ && cur_.kind == it.kind) {  // Same slider: new value, full time again, no re-present.
+                const bool changed = cur_.level != it.level || cur_.on != it.on;
                 cur_.level = it.level;
                 cur_.on = it.on;
                 cur_.remaining = it.ms;
                 AimFill(it.level);
-                IslandRecompute();
+                AimSpring(mute_, it.on ? 1.0f : 0.0f, kAmQuickK, kAmQuickC);
+                if (changed) sv_->Invalidate();  // Same size: a repaint, not a new layout.
                 return;
             }
-            if (hasCur_ && cur_.kind != AK::Clipboard && !IsLevel()) pending_.push_front(cur_);
-            cur_ = it;
-            hasCur_ = true;
-            // A new card starts from the previous reading and springs to the new one.
-            fill_.Snap(std::clamp((levelFrom_ >= 0 ? levelFrom_ : it.level) / 100.0f, 0.0f, 1.0f));
-            AimFill(it.level);
-            Present();
+            {
+                // Volume to brightness (or back) under the pointer: the card stays grown, no shrink-and-grow.
+                const bool keepHover = hovered_ && IsLevel();
+                if (hasCur_ && cur_.kind != AK::Clipboard && !IsLevel()) pending_.push_front(cur_);
+                cur_ = it;
+                hasCur_ = true;
+                // A new card starts from the previous reading and springs to the new one.
+                fill_.Snap(std::clamp((levelFrom_ >= 0 ? levelFrom_ : it.level) / 100.0f, 0.0f, 1.0f));
+                mute_.Snap(it.on ? 1.0f : 0.0f);
+                AimFill(it.level);
+                Present();
+                if (keepHover) {
+                    hovered_ = true;
+                    IslandRecompute();
+                }
+            }
             return;
         case AK::Caps:
             if (hasCur_ && cur_.kind == AK::Caps) { cur_ = it; Present(); return; }
@@ -8005,11 +8456,8 @@ void AlertsModule::OnLevels(WPARAM wp, LPARAM lp) {
 }
 
 void AlertsModule::AimFill(int level) {
-    const float to = std::clamp(level / 100.0f, 0.0f, 1.0f);
-    if (fill_.Settled() && fabsf(fill_.x - to) < fill_.eps) return;
-    if (fill_.Settled()) fillT_ = QpcSeconds();  // Moving again after a rest: no stale step.
-    fill_.Aim(to, 300.0f, 34.0f);                // About critically damped, settles in some 250 ms.
-    if (sv_) sv_->WakeAnimation();
+    // The QUICK spring (small sliders), retargeted from the current value and speed on every key step.
+    AimSpring(fill_, std::clamp(level / 100.0f, 0.0f, 1.0f), kAmQuickK, kAmQuickC);
 }
 
 void AlertsModule::SetLevelAt(float x) {
@@ -8020,7 +8468,13 @@ void AlertsModule::SetLevelAt(float x) {
     if (v == cur_.level) { sv_->Invalidate(); return; }
     cur_.level = v;
     cur_.remaining = cur_.ms;
-    if (cur_.kind == AK::Volume) { g_alSetVolume = v; lastVol_ = v; cur_.on = false; }
+    if (cur_.kind == AK::Volume) {
+        g_alSetVolume = v;  // Setting a level unmutes (levels.inc).
+        lastVol_ = v;
+        lastMute_ = false;
+        cur_.on = false;
+        AimSpring(mute_, 0.0f, kAmQuickK, kAmQuickC);
+    }
     else { g_alSetBright = v; lastBright_ = v; }
     if (g_alLevelSet) SetEvent(g_alLevelSet);
     IslandRecompute();
@@ -8061,6 +8515,9 @@ bool AlertsModule::OnPointer(const PointerEvent& e, View v) {
         if (e.kind == PointerEvent::Move && !hovered_) { hovered_ = true; IslandRecompute(); }
         return true;
     }
+    // Tap feedback: the card lights up while pressed; on release it acts and leaves with the island.
+    if (e.kind == PointerEvent::Down && e.left) AimSpring(press_, 1.0f, kAmQuickK, kAmQuickC);
+    else if (e.kind == PointerEvent::Leave) AimSpring(press_, 0.0f, kAmQuickK, kAmQuickC);
     if (e.kind == PointerEvent::Move && !hovered_) { hovered_ = true; IslandRecompute(); }
     else if (e.kind == PointerEvent::Leave && hovered_) { hovered_ = false; IslandRecompute(); }
     return false;
@@ -8073,6 +8530,13 @@ void AlertsModule::Draw(const DrawCtx& c) {
     const D2D1_RECT_F r = c.rect;
     const float badge = 28.0f * s, bx = r.left + 10.0f * s, by = r.top + 8.0f * s;
     auto col = [&](D2D1_COLOR_F k, float a = 1.0f) { k.a *= a * c.alpha; c.brush->SetColor(k); };
+    // Every spring of the card, stepped by real time here, so it moves at the display's rate.
+    if (!SpringsSettled()) {
+        AmStep(fill_, c.now, springT_);
+        AmStep(mute_, c.now, springT_);
+        AmStep(press_, c.now, springT_);
+    }
+    springT_ = c.now;
 
     if (cur_.kind == AK::Volume || cur_.kind == AK::Brightness) {  // Glyph, track with fill, percent.
         const bool vol = cur_.kind == AK::Volume;
@@ -8085,17 +8549,24 @@ void AlertsModule::Draw(const DrawCtx& c) {
         const float gs = s * (1.0f + 0.4f * g);  // Glyph scale.
         const float lw = 1.4f * gs;
         const float cx = left + (24.0f + 6.0f * g) * s, cy = r.top + eh / 2.0f;
+        const float muted = vol ? Clamp01(mute_.x) : 0.0f;
         col(kFg);
         if (vol) {
             D2D1_POINT_2F p[] = {{cx - 8 * gs, cy - 3 * gs}, {cx - 4 * gs, cy - 3 * gs}, {cx + 1 * gs, cy - 7 * gs}, {cx + 1 * gs, cy + 7 * gs}, {cx - 4 * gs, cy + 3 * gs}, {cx - 8 * gs, cy + 3 * gs}};
             for (int i = 0; i < 6; i++) c.rt->DrawLine(p[i], p[(i + 1) % 6], c.brush, lw);
-            if (cur_.on) {  // Muted: a cross instead of waves.
-                c.rt->DrawLine(D2D1::Point2F(cx + 4 * gs, cy - 3 * gs), D2D1::Point2F(cx + 10 * gs, cy + 3 * gs), c.brush, lw);
-                c.rt->DrawLine(D2D1::Point2F(cx + 10 * gs, cy - 3 * gs), D2D1::Point2F(cx + 4 * gs, cy + 3 * gs), c.brush, lw);
-            } else if (cur_.level > 0) {
+            // Muting cross-fades the waves into a cross that grows from its centre.
+            if (muted > 0.01f) {
+                col(kFg, muted);
+                const float k = 0.6f + 0.4f * muted, mx = cx + 7 * gs;
+                c.rt->DrawLine(D2D1::Point2F(mx - 3 * gs * k, cy - 3 * gs * k), D2D1::Point2F(mx + 3 * gs * k, cy + 3 * gs * k), c.brush, lw);
+                c.rt->DrawLine(D2D1::Point2F(mx + 3 * gs * k, cy - 3 * gs * k), D2D1::Point2F(mx - 3 * gs * k, cy + 3 * gs * k), c.brush, lw);
+            }
+            if (muted < 0.99f && cur_.level > 0) {
+                col(kFg, 1.0f - muted);
                 c.rt->DrawLine(D2D1::Point2F(cx + 5 * gs, cy - 3 * gs), D2D1::Point2F(cx + 5 * gs, cy + 3 * gs), c.brush, lw);
                 if (cur_.level > 50) c.rt->DrawLine(D2D1::Point2F(cx + 9 * gs, cy - 6 * gs), D2D1::Point2F(cx + 9 * gs, cy + 6 * gs), c.brush, lw);
             }
+            col(kFg);
         } else {
             c.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.5f * gs, 3.5f * gs), c.brush, lw);
             for (int i = 0; i < 8; i++) {
@@ -8107,26 +8578,23 @@ void AlertsModule::Draw(const DrawCtx& c) {
         const float tr = std::max(tl, right - (52.0f + 8.0f * g + 12.0f * Dots()) * s);  // Never inverted while the body is narrow.
         trackL_ = tl - r.left;  // Pointer x is measured from the view's left edge, r.left.
         trackR_ = tr - r.left;
-        if (!fill_.Settled()) {  // Stepped by real time, here, so it moves at the display's rate.
-            double dt = c.now - fillT_;
-            if (dt > 0.05) dt = 0.05;
-            if (dt > 0) fill_.Step(dt);
-        }
-        fillT_ = c.now;
         const float frac = std::clamp(fill_.x, 0.0f, 1.0f);
         col(kTile);  // Track.
         c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tl, cy - th / 2, tr, cy + th / 2), th / 2, th / 2), c.brush);
         if (frac > 0) {
-            col(kFg, cur_.on ? 0.4f : 1.0f);
+            col(kFg, 1.0f - 0.6f * muted);
             c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tl, cy - th / 2, tl + std::max(th, (tr - tl) * frac), cy + th / 2), th / 2, th / 2), c.brush);
         }
         // The percent is laid out once per value at the hover size and scaled down: no new layout per frame.
+        // Right-aligned in a box as wide as the widest "100", so a new value never shifts its digits.
         const float big = g_text.DefaultSize() * 1.3f;
         if (!pctLayout_ || pctLevel_ != cur_.level || pctSize_ != big || pctScale_ != s) {
+            pctBoxW_ = ceilf(g_text.Measure(WidestDigitForm(L"100")) * 1.3f) + 2.0f;
             TextOpts o;
-            o.maxW = 48.0f * s;
+            o.maxW = pctBoxW_;
             o.maxH = 26.0f * s;
             o.size = big;
+            o.right = true;
             pctLayout_ = g_text.Layout(std::to_wstring(cur_.level), o);
             pctLevel_ = cur_.level;
             pctSize_ = big;
@@ -8144,6 +8612,12 @@ void AlertsModule::Draw(const DrawCtx& c) {
         return;
     }
 
+    // Pressed: a faint highlight of the card's own shape (radius 10), under the content.
+    if (const float pr = Clamp01(press_.x); pr > 0.01f) {
+        col(kFg, 0.07f * pr);
+        const float in = 3.0f * s;
+        c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), 10.0f * s, 10.0f * s), c.brush);
+    }
     // Badge: app icon, or a glyph for the kind.
     const D2D1_RECT_F br = D2D1::RectF(bx, by, bx + badge, by + badge);
     if (cur_.icon && cur_.icon->w > 0) {
@@ -8210,6 +8684,7 @@ void AlertsModule::Draw(const DrawCtx& c) {
 
 void AlertsModule::OnClickAlert() {
     if (!hasCur_ || IsLevel()) return;  // A slider is set by pressing on it, not dismissed.
+    AimSpring(press_, 0.0f, kAmQuickK, kAmQuickC);  // The highlight fades as the card acts and leaves.
     const AItem it = cur_;
     switch (it.kind) {
         case AK::Caps:
@@ -8298,7 +8773,6 @@ void AlertsModule::PublishGeometry() {
     SetPropW(g_hwnd, L"TopBarCentreTop", reinterpret_cast<HANDLE>((INT_PTR)r.top));
     SetPropW(g_hwnd, L"TopBarCentreRight", reinterpret_cast<HANDLE>((INT_PTR)r.right));
     SetPropW(g_hwnd, L"TopBarCentreBottom", reinterpret_cast<HANDLE>((INT_PTR)r.bottom));
-    Wh_Log(L"alerts: popup rect published %ld,%ld-%ld,%ld (px)", r.left, r.top, r.right, r.bottom);
 }
 
 // ---- Workers ----
@@ -8941,7 +9415,7 @@ bool AlDndOff() {
         ok = SUCCEEDED(qh->get_UserSelectedProfile(&now)) && now && !wcscmp(now, kAlProfileOff);
         if (now) CoTaskMemFree(now);
     }
-    Wh_Log(L"alerts: DND off via QuietHoursSettings: hr 0x%08lX, %s", (unsigned long)hr, ok ? L"verified" : L"not verified");
+    if (!ok) Wh_Log(L"alerts: DND off via QuietHoursSettings not verified, hr 0x%08lX", (unsigned long)hr);  // Errors only.
     qh->Release();
     return ok;
 }
@@ -9216,9 +9690,10 @@ std::wstring XferMB(double bytes) {
 const D2D1_COLOR_F kXferGreen = Rgb(48, 209, 88);
 
 // The round badge: a progress ring around an arrow (up = to the phone), a tick, or a cross.
-void DrawXferBadge(const Pg& p, const XferEntry& e, float cx, float cy, float r) {
+// shown: the fraction as drawn (it glides between the agent's 2 s updates), or < 0 for the raw one.
+void DrawXferBadge(const Pg& p, const XferEntry& e, float cx, float cy, float r, float shown = -1.0f) {
     const D2D1_COLOR_F accent = e.up ? Rgb(10, 132, 255) : kXferGreen;
-    const float frac = e.state == XS_Done ? 1.0f : e.total > 0 ? (float)std::min(e.done / e.total, 1.0) : 0.0f;
+    const float frac = e.state == XS_Done ? 1.0f : shown >= 0 ? shown : e.total > 0 ? (float)std::min(e.done / e.total, 1.0) : 0.0f;
     const float k = r / 8.0f;  // Glyphs are drawn for r = 8.
     p.Ring(cx, cy, r, 2, kHairline);
     if (e.state == XS_Done) DrawArcFrac(p, cx, cy, r, 1.0f, 2, kXferGreen);
@@ -9283,8 +9758,14 @@ public:
 
     void Draw(const DrawCtx& c) override {
         if (!shown_) return;
+        StepProgress(c.now);
         if (c.view == View::Pill) DrawPill(c);
         else DrawPage(c);
+    }
+    // Progress glides to each new reading on the MOVE spring, so the ring and the track never jump.
+    bool Animating(View) const override {
+        for (const auto& kv : prog_) if (!kv.second.Settled()) return true;
+        return false;
     }
 
 protected:
@@ -9351,7 +9832,7 @@ private:
         const XferEntry& e = rows_.front();
         Pg p(c);
         const float h = (c.rect.bottom - c.rect.top) / c.scale;
-        DrawXferBadge(p, e, 20.0f, h / 2, 8.0f);
+        DrawXferBadge(p, e, 20.0f, h / 2, 8.0f, Shown(e));
         std::wstring right = Detail(e, true), main = e.name;
         if (e.state == XS_Waiting && !Pending(e)) main = WaitText(e);
         if (e.state == XS_Failed && !e.error.empty()) main = e.error;
@@ -9374,7 +9855,7 @@ private:
             const XferEntry& e = rows_[i];
             const float t = 38.0f + i * (rowH + gap), b = t + rowH;
             p.Fill(left, t, right, b, 10, kTile);
-            DrawXferBadge(p, e, left + 22, (t + b) / 2, 11.0f);
+            DrawXferBadge(p, e, left + 22, (t + b) / 2, 11.0f, Shown(e));
 
             // Buttons, right to left: cancel, then pause/resume.
             const bool live = XferLive(e.state) && !Pending(e);
@@ -9414,7 +9895,7 @@ private:
             p.Text(e.name, tx, t + 5, textRight, t + 23, 13, kFg, TF_Ellipsis, 600);
             p.Text(Detail(e, false), tx, t + 23, textRight, t + 39, 11, DetailColor(e), TF_Ellipsis);
             if (XferLive(e.state) && e.total > 0) {  // A hairline progress track along the row's foot.
-                const float frac = (float)std::min(e.done / e.total, 1.0);
+                const float frac = Shown(e);
                 p.Line(tx, b - 4, textRight, b - 4, 2.0f, kHairline);
                 if (frac > 0.002f) p.Line(tx, b - 4, tx + (textRight - tx) * frac, b - 4, 2.0f,
                                           e.state == XS_Paused ? kAmber : e.up ? Rgb(10, 132, 255) : kXferGreen);
@@ -9451,6 +9932,7 @@ private:
         const int wasState = rows_.empty() ? -1 : rows_.front().state;
         const size_t wasCount = rows_.size();
         rows_ = std::move(rows);
+        AimProgress();
         live_ = (int)live.size();
         outcomes_ = (int)done.size();
         shown_ = !rows_.empty();
@@ -9461,6 +9943,49 @@ private:
         else if (shown_) sv_->Invalidate();
     }
 
+    static float RawFrac(const XferEntry& e) {
+        if (e.state == XS_Done) return 1.0f;
+        return e.total > 0 ? (float)std::min(e.done / e.total, 1.0) : 0.0f;
+    }
+    float Shown(const XferEntry& e) const {
+        const auto it = prog_.find(e.id);
+        return it == prog_.end() ? RawFrac(e) : std::clamp(it->second.x, 0.0f, 1.0f);
+    }
+    // One spring per transfer on show: a new one starts where it is, a known one glides to the new
+    // reading from its current value and speed. Gone transfers drop theirs.
+    void AimProgress() {
+        std::map<std::wstring, Spring> keep;
+        bool moving = false, wasSettled = !Animating(View::Pill);
+        for (const XferEntry& e : rows_) {
+            const float to = RawFrac(e);
+            auto it = prog_.find(e.id);
+            Spring sp;
+            if (it == prog_.end()) {
+                sp.Unit();
+                sp.Snap(to);
+            } else {
+                sp = it->second;
+                if (fabsf(sp.target - to) > 0.0005f) {
+                    AmAim(sp, to, kAmMoveK, kAmMoveC);
+                    moving = true;
+                }
+            }
+            keep[e.id] = sp;
+        }
+        prog_ = std::move(keep);
+        if (moving && sv_) {
+            if (wasSettled) progT_ = QpcSeconds();
+            sv_->WakeAnimation();
+        }
+    }
+    void StepProgress(double now) {
+        if (now == progT_) return;  // Pill and page in one frame: step once.
+        for (auto& kv : prog_) AmStep(kv.second, now, progT_);
+        progT_ = now;
+    }
+
+    std::map<std::wstring, Spring> prog_;  // Transfer id -> drawn fraction.
+    double progT_ = 0;
     HANDLE thread_ = nullptr;
     XferSnap snap_;
     std::vector<XferEntry> rows_;  // rows_[0] is the pill's.
@@ -9641,14 +10166,39 @@ RECT HitRectById(int id) {
     return RECT{};
 }
 
-// Hover follows stable ids, and only the old and new highlight are redrawn.
+// Hover follows stable ids. The highlight fades in on the QUICK spring, and the one it leaves fades out
+// at the same time; moving back onto the one still fading picks it up where it is. Only the two
+// highlights are redrawn, and only the bar: these frames never repaint the island.
 void SetHover(int id) {
     if (id == g_hoverId) {
         return;
     }
-    Invalidate(HitRectById(g_hoverId));
+    const int prev = g_hoverId;
+    const Spring was = g_hoverIn;
+    if (id != H_none && id == g_hoverOutId) {
+        g_hoverIn.x = g_hoverOut.x;  // Back onto the highlight still fading out: carry on from there.
+        g_hoverIn.v = g_hoverOut.v;
+    } else {
+        g_hoverIn.Snap(0.0f);
+    }
+    if (prev != H_none) {
+        Invalidate(HitRectById(g_hoverOutId));  // A third highlight still fading is dropped: redraw where it was.
+        g_hoverOutId = prev;
+        g_hoverOut.x = was.x;
+        g_hoverOut.v = was.v;
+    } else if (id == g_hoverOutId) {
+        g_hoverOutId = H_none;
+    }
     g_hoverId = id;
+    g_hoverIn.Quick(id != H_none ? 1.0f : 0.0f);
+    g_hoverOut.Quick(0.0f);
+    if (g_hoverOutId == H_none) g_hoverOut.Snap(0.0f);
+    Invalidate(HitRectById(prev));
     Invalidate(HitRectById(id));
+    if (!HoverSettled()) {
+        if (!g_clock.Active()) g_lastFrame = 0;
+        g_clock.WakeQuiet();
+    }
 }
 
 // The hit list moves with the buttons: resync hover against the new layout.
@@ -9660,23 +10210,37 @@ void ResyncHover() {
     SetHover(HitIdAt(p));
 }
 
-// One display frame: the springs step by the real time since the last one (QPC, at most 50 ms).
+// One display frame: the springs step by the real time since the last one (QPC, at most kMaxFrameDt).
+// The clock stops as soon as nothing moves. The island is repainted only when it, or a module, asked
+// for frames (FrameClock::Wake), not for frames the bar's own hover asked for.
+unsigned g_wakesSeen = 0;
 void StepFrame() {
     g_clock.Acked();
     const double now = QpcSeconds();
     double dt = g_lastFrame ? now - g_lastFrame : 1.0 / 60.0;
-    if (dt > 0.05) dt = 0.05;
+    if (dt > kMaxFrameDt) dt = kMaxFrameDt;
+    if (dt < 0) dt = 0;
     g_lastFrame = now;
     g_frameDt = dt;
+    const unsigned wakes = g_clock.Wakes();
+    const bool islandBusy = !IslandSettled() || ModulesAnimating() || wakes != g_wakesSeen;
+    g_wakesSeen = wakes;
     g_isW.Step(dt);
     g_isH.Step(dt);
     g_mix.Step(dt);
     g_cover.Step(dt);
-    if (IslandSettled() && !ModulesAnimating()) {
+    if (!HoverSettled()) {
+        g_hoverIn.Step(dt);
+        g_hoverOut.Step(dt);
+        Invalidate(HitRectById(g_hoverId));
+        Invalidate(HitRectById(g_hoverOutId));
+        if (g_hoverOut.Settled() && g_hoverOut.x == 0.0f) g_hoverOutId = H_none;
+    }
+    if (IslandSettled() && !ModulesAnimating() && HoverSettled()) {
         g_clock.Sleep();
         g_lastFrame = 0;
     }
-    g_isDirty = true;
+    if (islandBusy) g_isDirty = true;
     Paint();
     IslandPaint();
 }
@@ -9722,7 +10286,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSELEAVE:
             g_tracking = false;
-            SetHover(H_none);
+            SetHover(H_none);  // Fades out.
             return 0;
         case WM_APP_PAINT:
             Paint();

@@ -125,14 +125,39 @@ RECT HitRectById(int id) {
     return RECT{};
 }
 
-// Hover follows stable ids, and only the old and new highlight are redrawn.
+// Hover follows stable ids. The highlight fades in on the QUICK spring, and the one it leaves fades out
+// at the same time; moving back onto the one still fading picks it up where it is. Only the two
+// highlights are redrawn, and only the bar: these frames never repaint the island.
 void SetHover(int id) {
     if (id == g_hoverId) {
         return;
     }
-    Invalidate(HitRectById(g_hoverId));
+    const int prev = g_hoverId;
+    const Spring was = g_hoverIn;
+    if (id != H_none && id == g_hoverOutId) {
+        g_hoverIn.x = g_hoverOut.x;  // Back onto the highlight still fading out: carry on from there.
+        g_hoverIn.v = g_hoverOut.v;
+    } else {
+        g_hoverIn.Snap(0.0f);
+    }
+    if (prev != H_none) {
+        Invalidate(HitRectById(g_hoverOutId));  // A third highlight still fading is dropped: redraw where it was.
+        g_hoverOutId = prev;
+        g_hoverOut.x = was.x;
+        g_hoverOut.v = was.v;
+    } else if (id == g_hoverOutId) {
+        g_hoverOutId = H_none;
+    }
     g_hoverId = id;
+    g_hoverIn.Quick(id != H_none ? 1.0f : 0.0f);
+    g_hoverOut.Quick(0.0f);
+    if (g_hoverOutId == H_none) g_hoverOut.Snap(0.0f);
+    Invalidate(HitRectById(prev));
     Invalidate(HitRectById(id));
+    if (!HoverSettled()) {
+        if (!g_clock.Active()) g_lastFrame = 0;
+        g_clock.WakeQuiet();
+    }
 }
 
 // The hit list moves with the buttons: resync hover against the new layout.
@@ -144,23 +169,37 @@ void ResyncHover() {
     SetHover(HitIdAt(p));
 }
 
-// One display frame: the springs step by the real time since the last one (QPC, at most 50 ms).
+// One display frame: the springs step by the real time since the last one (QPC, at most kMaxFrameDt).
+// The clock stops as soon as nothing moves. The island is repainted only when it, or a module, asked
+// for frames (FrameClock::Wake), not for frames the bar's own hover asked for.
+unsigned g_wakesSeen = 0;
 void StepFrame() {
     g_clock.Acked();
     const double now = QpcSeconds();
     double dt = g_lastFrame ? now - g_lastFrame : 1.0 / 60.0;
-    if (dt > 0.05) dt = 0.05;
+    if (dt > kMaxFrameDt) dt = kMaxFrameDt;
+    if (dt < 0) dt = 0;
     g_lastFrame = now;
     g_frameDt = dt;
+    const unsigned wakes = g_clock.Wakes();
+    const bool islandBusy = !IslandSettled() || ModulesAnimating() || wakes != g_wakesSeen;
+    g_wakesSeen = wakes;
     g_isW.Step(dt);
     g_isH.Step(dt);
     g_mix.Step(dt);
     g_cover.Step(dt);
-    if (IslandSettled() && !ModulesAnimating()) {
+    if (!HoverSettled()) {
+        g_hoverIn.Step(dt);
+        g_hoverOut.Step(dt);
+        Invalidate(HitRectById(g_hoverId));
+        Invalidate(HitRectById(g_hoverOutId));
+        if (g_hoverOut.Settled() && g_hoverOut.x == 0.0f) g_hoverOutId = H_none;
+    }
+    if (IslandSettled() && !ModulesAnimating() && HoverSettled()) {
         g_clock.Sleep();
         g_lastFrame = 0;
     }
-    g_isDirty = true;
+    if (islandBusy) g_isDirty = true;
     Paint();
     IslandPaint();
 }
@@ -206,7 +245,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_MOUSELEAVE:
             g_tracking = false;
-            SetHover(H_none);
+            SetHover(H_none);  // Fades out.
             return 0;
         case WM_APP_PAINT:
             Paint();

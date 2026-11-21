@@ -208,8 +208,8 @@ public:
     void Draw(const DrawCtx& c) override;
     bool OnPointer(const PointerEvent& e, View v) override;
     void OnClickAlert() override;
-    // The slider's fill runs on its own spring; the frame clock runs only while it moves.
-    bool Animating(View v) const override { return v == View::Alert && IsLevel() && !fill_.Settled(); }
+    // The slider's fill and mute, and a card's press highlight, run on springs; the frame clock runs only while they move.
+    bool Animating(View v) const override { return v == View::Alert && !SpringsSettled(); }
     void OnSettings(const Settings&) override { pctLayout_.Reset(); }  // The font may have changed.
     void OnVisibility(View v, bool shown) override {
         if (v != View::Alert) return;
@@ -248,6 +248,14 @@ private:
     bool IsLevel() const { return hasCur_ && (cur_.kind == AK::Volume || cur_.kind == AK::Brightness); }
     void SetLevelAt(float x);
     void AimFill(int level);
+    bool SpringsSettled() const { return fill_.Settled() && mute_.Settled() && press_.Settled(); }
+    // Retargets one of the card's springs from where it is; restarts the step clock only after a rest.
+    void AimSpring(Spring& sp, float to, float k, float c) {
+        if (sp.target == to && sp.Settled()) return;
+        if (SpringsSettled()) springT_ = QpcSeconds();
+        AmAim(sp, to, k, c);
+        if (sv_) sv_->WakeAnimation();
+    }
     void Launch(const wchar_t* uri) { ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL); }
 
     Services* sv_ = nullptr;
@@ -268,10 +276,12 @@ private:
     float trackL_ = 0, trackR_ = 0;  // Slider track, pixels from the card's left edge.
     int levelFrom_ = -1;             // The reading before the one being shown, for the fill to start from.
     Spring fill_;                    // Fill fraction as drawn: springs to key presses, follows a drag at once.
-    double fillT_ = 0;               // QPC time of the last fill step.
+    Spring mute_;                    // 0 sound, 1 muted: the waves fade into the cross, the fill dims.
+    Spring press_;                   // Tap feedback on a card: 0 none, 1 pressed.
+    double springT_ = 0;             // QPC time of the last spring step.
     Com<IDWriteTextLayout> pctLayout_;  // The percent, laid out once per value at the hover size.
     int pctLevel_ = -1;
-    float pctSize_ = 0, pctScale_ = 0;
+    float pctSize_ = 0, pctScale_ = 0, pctBoxW_ = 0;
     bool mic_ = false, cam_ = false;
     std::wstring micApp_, camApp_;
     HPOWERNOTIFY powerA_ = nullptr, powerB_ = nullptr;
@@ -296,6 +306,7 @@ private:
 
 void AlertsModule::Present() {
     hovered_ = false;
+    press_.Snap(0);
     if (cur_.remaining <= 0) cur_.remaining = cur_.ms;
     sv_->ShowAlert(this, AlPriority(cur_.kind), 0);
     if (hwnd_) SetTimer(hwnd_, kAlTick, 100, nullptr);
@@ -334,20 +345,31 @@ void AlertsModule::Enqueue(AItem it) {
         case AK::Volume:
         case AK::Brightness:
             if (hasCur_ && cur_.kind == it.kind) {  // Same slider: new value, full time again, no re-present.
+                const bool changed = cur_.level != it.level || cur_.on != it.on;
                 cur_.level = it.level;
                 cur_.on = it.on;
                 cur_.remaining = it.ms;
                 AimFill(it.level);
-                IslandRecompute();
+                AimSpring(mute_, it.on ? 1.0f : 0.0f, kAmQuickK, kAmQuickC);
+                if (changed) sv_->Invalidate();  // Same size: a repaint, not a new layout.
                 return;
             }
-            if (hasCur_ && cur_.kind != AK::Clipboard && !IsLevel()) pending_.push_front(cur_);
-            cur_ = it;
-            hasCur_ = true;
-            // A new card starts from the previous reading and springs to the new one.
-            fill_.Snap(std::clamp((levelFrom_ >= 0 ? levelFrom_ : it.level) / 100.0f, 0.0f, 1.0f));
-            AimFill(it.level);
-            Present();
+            {
+                // Volume to brightness (or back) under the pointer: the card stays grown, no shrink-and-grow.
+                const bool keepHover = hovered_ && IsLevel();
+                if (hasCur_ && cur_.kind != AK::Clipboard && !IsLevel()) pending_.push_front(cur_);
+                cur_ = it;
+                hasCur_ = true;
+                // A new card starts from the previous reading and springs to the new one.
+                fill_.Snap(std::clamp((levelFrom_ >= 0 ? levelFrom_ : it.level) / 100.0f, 0.0f, 1.0f));
+                mute_.Snap(it.on ? 1.0f : 0.0f);
+                AimFill(it.level);
+                Present();
+                if (keepHover) {
+                    hovered_ = true;
+                    IslandRecompute();
+                }
+            }
             return;
         case AK::Caps:
             if (hasCur_ && cur_.kind == AK::Caps) { cur_ = it; Present(); return; }
@@ -613,11 +635,8 @@ void AlertsModule::OnLevels(WPARAM wp, LPARAM lp) {
 }
 
 void AlertsModule::AimFill(int level) {
-    const float to = std::clamp(level / 100.0f, 0.0f, 1.0f);
-    if (fill_.Settled() && fabsf(fill_.x - to) < fill_.eps) return;
-    if (fill_.Settled()) fillT_ = QpcSeconds();  // Moving again after a rest: no stale step.
-    fill_.Aim(to, 300.0f, 34.0f);                // About critically damped, settles in some 250 ms.
-    if (sv_) sv_->WakeAnimation();
+    // The QUICK spring (small sliders), retargeted from the current value and speed on every key step.
+    AimSpring(fill_, std::clamp(level / 100.0f, 0.0f, 1.0f), kAmQuickK, kAmQuickC);
 }
 
 void AlertsModule::SetLevelAt(float x) {
@@ -628,7 +647,13 @@ void AlertsModule::SetLevelAt(float x) {
     if (v == cur_.level) { sv_->Invalidate(); return; }
     cur_.level = v;
     cur_.remaining = cur_.ms;
-    if (cur_.kind == AK::Volume) { g_alSetVolume = v; lastVol_ = v; cur_.on = false; }
+    if (cur_.kind == AK::Volume) {
+        g_alSetVolume = v;  // Setting a level unmutes (levels.inc).
+        lastVol_ = v;
+        lastMute_ = false;
+        cur_.on = false;
+        AimSpring(mute_, 0.0f, kAmQuickK, kAmQuickC);
+    }
     else { g_alSetBright = v; lastBright_ = v; }
     if (g_alLevelSet) SetEvent(g_alLevelSet);
     IslandRecompute();
@@ -669,6 +694,9 @@ bool AlertsModule::OnPointer(const PointerEvent& e, View v) {
         if (e.kind == PointerEvent::Move && !hovered_) { hovered_ = true; IslandRecompute(); }
         return true;
     }
+    // Tap feedback: the card lights up while pressed; on release it acts and leaves with the island.
+    if (e.kind == PointerEvent::Down && e.left) AimSpring(press_, 1.0f, kAmQuickK, kAmQuickC);
+    else if (e.kind == PointerEvent::Leave) AimSpring(press_, 0.0f, kAmQuickK, kAmQuickC);
     if (e.kind == PointerEvent::Move && !hovered_) { hovered_ = true; IslandRecompute(); }
     else if (e.kind == PointerEvent::Leave && hovered_) { hovered_ = false; IslandRecompute(); }
     return false;
@@ -681,6 +709,13 @@ void AlertsModule::Draw(const DrawCtx& c) {
     const D2D1_RECT_F r = c.rect;
     const float badge = 28.0f * s, bx = r.left + 10.0f * s, by = r.top + 8.0f * s;
     auto col = [&](D2D1_COLOR_F k, float a = 1.0f) { k.a *= a * c.alpha; c.brush->SetColor(k); };
+    // Every spring of the card, stepped by real time here, so it moves at the display's rate.
+    if (!SpringsSettled()) {
+        AmStep(fill_, c.now, springT_);
+        AmStep(mute_, c.now, springT_);
+        AmStep(press_, c.now, springT_);
+    }
+    springT_ = c.now;
 
     if (cur_.kind == AK::Volume || cur_.kind == AK::Brightness) {  // Glyph, track with fill, percent.
         const bool vol = cur_.kind == AK::Volume;
@@ -693,17 +728,24 @@ void AlertsModule::Draw(const DrawCtx& c) {
         const float gs = s * (1.0f + 0.4f * g);  // Glyph scale.
         const float lw = 1.4f * gs;
         const float cx = left + (24.0f + 6.0f * g) * s, cy = r.top + eh / 2.0f;
+        const float muted = vol ? Clamp01(mute_.x) : 0.0f;
         col(kFg);
         if (vol) {
             D2D1_POINT_2F p[] = {{cx - 8 * gs, cy - 3 * gs}, {cx - 4 * gs, cy - 3 * gs}, {cx + 1 * gs, cy - 7 * gs}, {cx + 1 * gs, cy + 7 * gs}, {cx - 4 * gs, cy + 3 * gs}, {cx - 8 * gs, cy + 3 * gs}};
             for (int i = 0; i < 6; i++) c.rt->DrawLine(p[i], p[(i + 1) % 6], c.brush, lw);
-            if (cur_.on) {  // Muted: a cross instead of waves.
-                c.rt->DrawLine(D2D1::Point2F(cx + 4 * gs, cy - 3 * gs), D2D1::Point2F(cx + 10 * gs, cy + 3 * gs), c.brush, lw);
-                c.rt->DrawLine(D2D1::Point2F(cx + 10 * gs, cy - 3 * gs), D2D1::Point2F(cx + 4 * gs, cy + 3 * gs), c.brush, lw);
-            } else if (cur_.level > 0) {
+            // Muting cross-fades the waves into a cross that grows from its centre.
+            if (muted > 0.01f) {
+                col(kFg, muted);
+                const float k = 0.6f + 0.4f * muted, mx = cx + 7 * gs;
+                c.rt->DrawLine(D2D1::Point2F(mx - 3 * gs * k, cy - 3 * gs * k), D2D1::Point2F(mx + 3 * gs * k, cy + 3 * gs * k), c.brush, lw);
+                c.rt->DrawLine(D2D1::Point2F(mx + 3 * gs * k, cy - 3 * gs * k), D2D1::Point2F(mx - 3 * gs * k, cy + 3 * gs * k), c.brush, lw);
+            }
+            if (muted < 0.99f && cur_.level > 0) {
+                col(kFg, 1.0f - muted);
                 c.rt->DrawLine(D2D1::Point2F(cx + 5 * gs, cy - 3 * gs), D2D1::Point2F(cx + 5 * gs, cy + 3 * gs), c.brush, lw);
                 if (cur_.level > 50) c.rt->DrawLine(D2D1::Point2F(cx + 9 * gs, cy - 6 * gs), D2D1::Point2F(cx + 9 * gs, cy + 6 * gs), c.brush, lw);
             }
+            col(kFg);
         } else {
             c.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.5f * gs, 3.5f * gs), c.brush, lw);
             for (int i = 0; i < 8; i++) {
@@ -715,26 +757,23 @@ void AlertsModule::Draw(const DrawCtx& c) {
         const float tr = std::max(tl, right - (52.0f + 8.0f * g + 12.0f * Dots()) * s);  // Never inverted while the body is narrow.
         trackL_ = tl - r.left;  // Pointer x is measured from the view's left edge, r.left.
         trackR_ = tr - r.left;
-        if (!fill_.Settled()) {  // Stepped by real time, here, so it moves at the display's rate.
-            double dt = c.now - fillT_;
-            if (dt > 0.05) dt = 0.05;
-            if (dt > 0) fill_.Step(dt);
-        }
-        fillT_ = c.now;
         const float frac = std::clamp(fill_.x, 0.0f, 1.0f);
         col(kTile);  // Track.
         c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tl, cy - th / 2, tr, cy + th / 2), th / 2, th / 2), c.brush);
         if (frac > 0) {
-            col(kFg, cur_.on ? 0.4f : 1.0f);
+            col(kFg, 1.0f - 0.6f * muted);
             c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tl, cy - th / 2, tl + std::max(th, (tr - tl) * frac), cy + th / 2), th / 2, th / 2), c.brush);
         }
         // The percent is laid out once per value at the hover size and scaled down: no new layout per frame.
+        // Right-aligned in a box as wide as the widest "100", so a new value never shifts its digits.
         const float big = g_text.DefaultSize() * 1.3f;
         if (!pctLayout_ || pctLevel_ != cur_.level || pctSize_ != big || pctScale_ != s) {
+            pctBoxW_ = ceilf(g_text.Measure(WidestDigitForm(L"100")) * 1.3f) + 2.0f;
             TextOpts o;
-            o.maxW = 48.0f * s;
+            o.maxW = pctBoxW_;
             o.maxH = 26.0f * s;
             o.size = big;
+            o.right = true;
             pctLayout_ = g_text.Layout(std::to_wstring(cur_.level), o);
             pctLevel_ = cur_.level;
             pctSize_ = big;
@@ -752,6 +791,12 @@ void AlertsModule::Draw(const DrawCtx& c) {
         return;
     }
 
+    // Pressed: a faint highlight of the card's own shape (radius 10), under the content.
+    if (const float pr = Clamp01(press_.x); pr > 0.01f) {
+        col(kFg, 0.07f * pr);
+        const float in = 3.0f * s;
+        c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), 10.0f * s, 10.0f * s), c.brush);
+    }
     // Badge: app icon, or a glyph for the kind.
     const D2D1_RECT_F br = D2D1::RectF(bx, by, bx + badge, by + badge);
     if (cur_.icon && cur_.icon->w > 0) {
@@ -818,6 +863,7 @@ void AlertsModule::Draw(const DrawCtx& c) {
 
 void AlertsModule::OnClickAlert() {
     if (!hasCur_ || IsLevel()) return;  // A slider is set by pressing on it, not dismissed.
+    AimSpring(press_, 0.0f, kAmQuickK, kAmQuickC);  // The highlight fades as the card acts and leaves.
     const AItem it = cur_;
     switch (it.kind) {
         case AK::Caps:
@@ -906,7 +952,6 @@ void AlertsModule::PublishGeometry() {
     SetPropW(g_hwnd, L"TopBarCentreTop", reinterpret_cast<HANDLE>((INT_PTR)r.top));
     SetPropW(g_hwnd, L"TopBarCentreRight", reinterpret_cast<HANDLE>((INT_PTR)r.right));
     SetPropW(g_hwnd, L"TopBarCentreBottom", reinterpret_cast<HANDLE>((INT_PTR)r.bottom));
-    Wh_Log(L"alerts: popup rect published %ld,%ld-%ld,%ld (px)", r.left, r.top, r.right, r.bottom);
 }
 
 // ---- Workers ----

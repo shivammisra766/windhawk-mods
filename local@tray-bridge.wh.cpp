@@ -2,7 +2,7 @@
 // @id              tray-bridge
 // @name            Tray bridge
 // @description     Passes tray icon updates to the top bar, and places the volume and brightness popup over its centre bubble
-// @version         1.12
+// @version         1.13
 // @author          local
 // @include         explorer.exe
 // @architecture    x86-64
@@ -16,6 +16,9 @@
 - osdUnits: 0
   $name: Popup rectangle units
   $description: 0 means device independent pixels (the logged rect divided by the bar's scale), 1 means physical pixels.
+- verboseLog: 0
+  $name: Verbose log
+  $description: 1 also logs every popup, volume key and tray replay (needs Windhawk logging on). 0 logs only setup and failures.
 */
 // ==/WindhawkModSettings==
 
@@ -79,6 +82,9 @@ struct BarTrayMessage {
 
 HANDLE g_stopEvent = nullptr;
 HANDLE g_setupThread = nullptr;
+// 1.13: per-event lines (popups, volume keys, replays) only with the verboseLog setting; read once at load,
+// since a settings change reloads the mod.
+bool g_verbose = false;
 HHOOK g_hook = nullptr;
 HWND g_tray = nullptr;
 
@@ -240,7 +246,7 @@ void Replay(HWND bar) {
     for (size_t i = g_known.size(); i-- > 0;) {
         if (!IsWindow(reinterpret_cast<HWND>((UINT_PTR)g_known[i].hwnd))) DropKnown(i);
     }
-    Wh_Log(L"Replaying %d tray icons to the bar", (int)g_known.size());
+    if (g_verbose) Wh_Log(L"Replaying %d tray icons to the bar", (int)g_known.size());
     for (const KnownIcon& k : g_known) {
         if (WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) return;
         BarTrayMessage msg{};
@@ -376,7 +382,7 @@ DWORD WINAPI SetupThread(void*) {
 // popup. When the bar is up, the answer is the bar's centre bubble. The bar publishes the rectangle (screen
 // pixels) as TopBarCentreLeft/Top/Right/Bottom on its window and is told with a registered message that
 // the popup is being shown. If the symbol is missing the hook is simply absent and the registry position
-// (PositionIndex=3, top centre) applies. Every call is logged so the units can be checked.
+// (PositionIndex=3, top centre) applies. With verboseLog every call is logged so the units can be checked.
 struct FRect { float x, y, w, h; };
 using GetPositionRect_t = FRect* (*)(void* self, FRect* result, const FRect* input);
 GetPositionRect_t g_originalGetPositionRect = nullptr;
@@ -386,7 +392,7 @@ FRect* GetPositionRect_Hook(void* self, FRect* result, const FRect* input) {
     FRect* ret = g_originalGetPositionRect(self, result, input);
     FRect* out = ret ? ret : result;
     const int mode = Wh_GetIntSetting(L"osdOverride");
-    if (out) Wh_Log(L"GetPositionRect in=%.0f,%.0f %.0fx%.0f mode=%d", out->x, out->y, out->w, out->h, mode);
+    if (out && g_verbose) Wh_Log(L"GetPositionRect in=%.0f,%.0f %.0fx%.0f mode=%d", out->x, out->y, out->w, out->h, mode);
     // 2: the island draws its own slider; the native popup goes off-screen while the bar is up.
     if (mode == 2 && out) {
         HWND bar = FindWindowW(L"WindhawkTopBar", nullptr);
@@ -466,7 +472,7 @@ void CALLBACK PopupShown(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG id
     const DWORD noBorder = 0xFFFFFFFE;   // DWMWA_COLOR_NONE
     g_dwmSet(hwnd, 38, &noBackdrop, sizeof(noBackdrop));  // DWMWA_SYSTEMBACKDROP_TYPE
     g_dwmSet(hwnd, 34, &noBorder, sizeof(noBorder));      // DWMWA_BORDER_COLOR
-    Wh_Log(L"Popup %p: backdrop and border off", hwnd);
+    if (g_verbose) Wh_Log(L"Popup %p: backdrop and border off", hwnd);
 }
 
 DWORD WINAPI PopupThread(void*) {
@@ -489,6 +495,7 @@ HANDLE g_popupThread = nullptr;
 }  // namespace
 
 BOOL Wh_ModInit() {
+    g_verbose = Wh_GetIntSetting(L"verboseLog") != 0;
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     InitializeCriticalSection(&g_queueLock);
     g_queueEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);

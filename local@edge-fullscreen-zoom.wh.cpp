@@ -2,7 +2,7 @@
 // @id              edge-fullscreen-zoom
 // @name            Edge fullscreen zoom
 // @description     Animates Edge entering and leaving fullscreen (video fullscreen, F11) with a zoom and crossfade
-// @version         1.2
+// @version         1.3
 // @author          local
 // @include         msedge.exe
 // @architecture    x86-64
@@ -11,8 +11,12 @@
 
 // ==WindhawkModSettings==
 /*
-- duration: 360
-  $name: Duration (ms)
+- enterMs: 260
+  $name: Enter duration (ms)
+  $description: Going fullscreen. Shared open curve, cubic-bezier(0.2, 0.9, 0.25, 1).
+- leaveMs: 160
+  $name: Leave duration (ms)
+  $description: Leaving fullscreen. Shared close curve, cubic-bezier(0.4, 0, 1, 1).
 */
 // ==/WindhawkModSettings==
 
@@ -40,6 +44,7 @@
 #include <atomic>
 #include <mutex>
 #include <cmath>
+#include <algorithm>
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
@@ -51,7 +56,9 @@ constexpr wchar_t kStillClass[] = L"EdgeFullscreenZoomStill";
 constexpr UINT kMsgCleanup = WM_APP + 0x51;
 constexpr UINT_PTR kSafetyTimer = 1;
 
-std::atomic<int> g_duration{360};
+// 1.3: the round-1 shared motion spec. Enter uses the open curve, leave the (faster) close curve.
+std::atomic<int> g_enterMs{260};
+std::atomic<int> g_leaveMs{160};
 thread_local bool t_inHook = false;
 HINSTANCE g_inst = nullptr;
 
@@ -66,6 +73,7 @@ struct Pending {
 struct Anim {
     HWND target = nullptr;
     bool enter = false;
+    int duration = 260;  // ms, fixed when the animation starts
     RECT from{};      // screen coords
     RECT monitor{};   // host rect, screen coords
     HBITMAP snap = nullptr;
@@ -220,10 +228,37 @@ void RegisterClasses() {
     });
 }
 
-// Ease out with a long, soft landing (close to cubic-bezier(0.22, 1, 0.36, 1)).
-double Ease(double t) {
-    double u = 1.0 - t;
-    return 1.0 - u * u * u * u * u * 0.35 - u * u * u * 0.65;
+// CSS-style cubic-bezier(x1, y1, x2, y2) evaluated at time fraction x (Newton, then bisection).
+double CubicBezier(double x1, double y1, double x2, double y2, double x) {
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    auto bx = [&](double t) { double u = 1 - t; return 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t; };
+    auto by = [&](double t) { double u = 1 - t; return 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t; };
+    auto dx = [&](double t) { double u = 1 - t; return 3 * u * u * x1 + 6 * u * t * (x2 - x1) + 3 * t * t * (1 - x2); };
+    double t = x;
+    for (int i = 0; i < 8; i++) {
+        double err = bx(t) - x;
+        if (std::fabs(err) < 1e-6) return by(t);
+        double d = dx(t);
+        if (std::fabs(d) < 1e-6) break;
+        t -= err / d;
+        if (t < 0 || t > 1) break;
+    }
+    double lo = 0, hi = 1;
+    t = x;
+    for (int i = 0; i < 40; i++) {
+        double v = bx(t);
+        if (std::fabs(v - x) < 1e-6) break;
+        if (v < x) lo = t; else hi = t;
+        t = (lo + hi) / 2;
+    }
+    return by(t);
+}
+
+// Shared motion spec (ROUND1.md): open/enter cubic-bezier(0.2, 0.9, 0.25, 1.0),
+// close/exit cubic-bezier(0.4, 0.0, 1.0, 1.0).
+double Ease(bool enter, double t) {
+    return enter ? CubicBezier(0.2, 0.9, 0.25, 1.0, t) : CubicBezier(0.4, 0.0, 1.0, 1.0, t);
 }
 
 double SmoothStep(double a, double b, double x) {
@@ -270,7 +305,11 @@ void ShowLive(Anim* a, const RECT& destScreen, BYTE opacity) {
 DWORD WINAPI Worker(void* pv) {
     Anim* a = static_cast<Anim*>(pv);
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    const double duration = (double)g_duration.load();
+    const double duration = (double)a->duration;
+    // The browser needs a few frames to draw at its new size, so the crossfade never starts before
+    // 40 ms or lasts under 60 ms, however short the animation is.
+    const double fadeFrom = std::min(0.9, std::max(0.18, 40.0 / duration));
+    const double fadeTo = std::min(1.0, std::max(0.62, fadeFrom + 60.0 / duration));
     LARGE_INTEGER freq, start, now;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&start);
@@ -280,10 +319,10 @@ DWORD WINAPI Worker(void* pv) {
         double t = (now.QuadPart - start.QuadPart) * 1000.0 / freq.QuadPart / duration;
         if (t >= 1.0) break;
         RECT dst = VisibleRect(a->target);
-        RECT r = Lerp(a->from, dst, Ease(t));
+        RECT r = Lerp(a->from, dst, Ease(a->enter, t));
         // The browser needs a few frames to draw at its new size; keep the still on top of
         // that, then let the live window take over.
-        BYTE live = (BYTE)std::lround(255.0 * SmoothStep(0.18, 0.62, t));
+        BYTE live = (BYTE)std::lround(255.0 * SmoothStep(fadeFrom, fadeTo, t));
         ShowThumb(a->thStill, ToHost(a, r), nullptr, live == 255 ? 0 : 255);
         ShowLive(a, r, live);
         DwmFlush();
@@ -312,6 +351,7 @@ Anim* Prepare(const Pending& p) {
     QueryPerformanceCounter(&a->t0);
     a->target = p.hwnd;
     a->enter = p.enter;
+    a->duration = p.enter ? g_enterMs.load() : g_leaveMs.load();
     a->from = p.from;
     a->snap = p.snap;
     MonitorRect(p.hwnd, &a->monitor);
@@ -349,7 +389,7 @@ Anim* Prepare(const Pending& p) {
     }
     ShowThumb(a->thStill, ToHost(a, a->from), nullptr, 255);
     ShowLive(a, a->from, 0);
-    SetTimer(a->host, kSafetyTimer, g_duration.load() + 700, nullptr);
+    SetTimer(a->host, kSafetyTimer, a->duration + 700, nullptr);
     return a;
 }
 
@@ -482,11 +522,17 @@ BOOL WINAPI SetWindowPos_Hook(HWND h, HWND after, int x, int y, int cx, int cy, 
     return r;
 }
 
-void LoadSettings() {
-    int d = Wh_GetIntSetting(L"duration");
+int ReadDuration(PCWSTR name, int fallback) {
+    int d = Wh_GetIntSetting(name);
+    if (d <= 0) d = fallback;  // missing value (settings from 1.2 had only "duration")
     if (d < 80) d = 80;
     if (d > 2000) d = 2000;
-    g_duration = d;
+    return d;
+}
+
+void LoadSettings() {
+    g_enterMs = ReadDuration(L"enterMs", 260);
+    g_leaveMs = ReadDuration(L"leaveMs", 160);
 }
 
 }  // namespace

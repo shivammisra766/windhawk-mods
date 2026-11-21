@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              local@translucent-windows
 // @name            Translucent Windows (plain tint, local)
-// @description     Translucent Windows 1.8.2 plus a no-blur "Plain tint" effect (ACCENT_ENABLE_TRANSPARENTGRADIENT); in explorer.exe confined to File Explorer folder windows
-// @version         1.8.2.2
+// @description     Translucent Windows 1.8.2 plus a no-blur "Plain tint" effect (ACCENT_ENABLE_TRANSPARENTGRADIENT) that also replaces Mica/Acrylic system backdrops; in explorer.exe confined to File Explorer folder windows
+// @version         1.8.2.5
 // @author          Undisputed00x
 // @github          https://github.com/Undisputed00x
 // @include         *
@@ -114,11 +114,12 @@ This is caused by default by the AccentBlur API.❕
       - acrylicsystem: Acrylic (SystemBackdrop)
       - mica: Mica (SystemBackdrop)
       - mica_tabbed: MicaAlt (SystemBackdrop)
-    - AccentBlurBehind: "C4000000"
+    - AccentBlurBehind: "DC000000"
       $name: 🔷 AccentBlurBehind / plain tint color
       $description: >-
-        Blending color with the blur background, or the plain tint color (e.g. C4000000).
-        Color in hexadecimal ARGB format e.g. 3A232323
+        Blending color with the blur background, or the plain tint color (e.g. DC000000).
+        Color in hexadecimal ARGB format e.g. 3A232323.
+        Plain tint also turns Mica/Acrylic system backdrops off (DWM and in-process WinUI/UWP ones).
   $name: 🔶 Translucent Effects
 - FlyoutsEffects: FALSE
   $name: 🔶 Flyout effects
@@ -145,7 +146,7 @@ This is caused by default by the AccentBlur API.❕
               Paint with accent color parts of windows theme. (Requires Windows theme custom rendering)
         $name: 🔶 Theme Customization
       - BackgroundEffects:
-        - type: none
+        - type: transparent
           $name: 🔷 Background translucent effects
           $description: >-
            Windows 11 version >= 22621.xxx (22H2) is required for SystemBackdrop effects.
@@ -156,11 +157,21 @@ This is caused by default by the AccentBlur API.❕
           - acrylicsystem: Acrylic (SystemBackdrop)
           - mica: Mica (SystemBackdrop)
           - mica_tabbed: MicaAlt (SystemBackdrop)
-        - AccentBlurBehind: "3A232323"
+        - AccentBlurBehind: "DC000000"
           $name: 🔷 AccentBlurBehind color blend
           $description: >-
-           Blending color with blur background.
-            Color in hexadecimal ARGB format e.g. 3A232323
+           Blending color with blur background, or the plain tint color.
+            Color in hexadecimal ARGB format e.g. 3A232323.
+            Recommended Notepad rule: custom rendering off, plain tint DC000000 (frame, title bar and tabs only; the text page is untouched).
+        - OpaqueBelow: 40
+          $name: 🔷 Plain tint band height (WinUI/UWP Mica windows)
+          $description: >-
+           Band mode (> 0): the window's DWM backdrop is left exactly as the app asks, and an
+           in-process Mica brush is replaced by the plain tint in the top band of this height
+           (100%-scale pixels: title bar, tabs, menu row) and the opaque Mica base colour
+           (#202020 dark, #F3F3F3 light) below it, so pages look as usual. If the app's Mica is
+           DWM-only, the window keeps its default look. 0 = whole window plain tint.
+           Notepad: 40 (tab strip), about 76 with the menu row.
         $name: 🔶 Translucent Effects
   $name: ⏩ Process Rules
   $description: >-
@@ -184,6 +195,9 @@ This is caused by default by the AccentBlur API.❕
 #include <d2d1.h>
 #include <wrl.h>
 #include <ShellScalingApi.h>
+#include <inspectable.h>
+#include <winstring.h>
+#include <intrin.h>
 
 #define RECTWIDTH(lprc)     ((lprc)->right - (lprc)->left)
 #define RECTHEIGHT(lprc)    ((lprc)->bottom - (lprc)->top)
@@ -206,7 +220,8 @@ This is caused by default by the AccentBlur API.❕
 
 static constexpr UINT ENABLE = 1;
 static constexpr UINT AUTO = 0; // DWMSBT_AUTO
-//static constexpr UINT NONE = 1; // DWMSBT_NONE
+static constexpr UINT SBT_NONE = 1; // DWMSBT_NONE
+static constexpr DWORD DWMWA_MICA_EFFECT_LEGACY = 1029; // undocumented pre-22H2 Mica switch (BOOL)
 static constexpr UINT MAINWINDOW = 2; // DWMSBT_MAINWINDOW
 static constexpr UINT TRANSIENTWINDOW = 3; // DWMSBT_TRANSIENTWINDOW
 static constexpr UINT TABBEDWINDOW = 4; // DWMSBT_TABBEDWINDOW
@@ -898,8 +913,26 @@ D2D1_COLOR_F IsAccentColorPossibleD2D(BYTE R, BYTE G, BYTE B, AccentColorShade A
         return MyD2D1Color(R, G, B);
 }
 
+// Defined with the in-process backdrop code further down.
+extern BOOL g_WucBackdropsEnabled;
+extern INT g_WucOpaqueBelowEpx;
+
+// Band mode (1.8.2.5): a process rule with a tinted band height (e.g. Notepad). The DWM side is left
+// exactly as the app asked (no accent, no frame extension, backdrop requests passed through), so a
+// page can never end up see-through; only an in-process Mica brush is replaced by the band brush.
+static BOOL BandMode()
+{
+    return g_WucBackdropsEnabled && g_WucOpaqueBelowEpx > 0;
+}
+
 HRESULT WINAPI HookedDwmSetWindowAttribute(HWND hWnd, DWORD dwAttribute, LPCVOID pvAttribute, DWORD cbAttribute)
 {
+    if (BandMode()) {
+        if ((dwAttribute == DWMWA_SYSTEMBACKDROP_TYPE || dwAttribute == DWMWA_MICA_EFFECT_LEGACY) && pvAttribute && cbAttribute >= sizeof(DWORD))
+            Wh_Log(L"dwm: band mode, pass-through attr %u = %u on %p [%s]", dwAttribute, *static_cast<const DWORD*>(pvAttribute), hWnd, GetWindowClass(hWnd).c_str());
+        return DwmSetWindowAttribute_orig(hWnd, dwAttribute, pvAttribute, cbAttribute);
+    }
+
     if(!IsWindowEligible(hWnd))
         return DwmSetWindowAttribute_orig(hWnd, dwAttribute, pvAttribute, cbAttribute);
 
@@ -926,6 +959,27 @@ HRESULT WINAPI HookedDwmSetWindowAttribute(HWND hWnd, DWORD dwAttribute, LPCVOID
         return DwmSetWindowAttribute_orig(hWnd, DWMWA_WINDOW_CORNER_PREFERENCE, &menuCornerRadius, sizeof(menuCornerRadius));
     }
     
+    // Local 1.8.2.3, plain tint outside explorer.exe: every system backdrop request (Mica, MicaAlt,
+    // Acrylic via DWMWA_SYSTEMBACKDROP_TYPE, the host backdrop brush, the legacy 1029 Mica switch)
+    // becomes DWMSBT_NONE, and the plain accent is put back on, since apps (WinUI/UWP frames,
+    // Settings, Notepad) ask again on activation and theme changes.
+    // explorer.exe keeps the verified 1.8.2.2 behaviour below (AUTO).
+    if (g_settings.BgType == g_settings.TransparentGradient && !g_GateToFolderWindows
+        && (dwAttribute == DWMWA_SYSTEMBACKDROP_TYPE || dwAttribute == DWMWA_USE_HOSTBACKDROPBRUSH
+            || dwAttribute == DWMWA_MICA_EFFECT_LEGACY))
+    {
+        HRESULT hr;
+        if (dwAttribute == DWMWA_MICA_EFFECT_LEGACY) {
+            BOOL off = FALSE;
+            DwmSetWindowAttribute_orig(hWnd, DWMWA_MICA_EFFECT_LEGACY, &off, sizeof(off));
+        }
+        hr = DwmSetWindowAttribute_orig(hWnd, DWMWA_SYSTEMBACKDROP_TYPE, &SBT_NONE, sizeof(UINT));
+        Wh_Log(L"dwm: attr %u = %u on %p [%s] -> DWMSBT_NONE + plain accent, hr=0x%08X", dwAttribute,
+               (pvAttribute && cbAttribute >= sizeof(DWORD)) ? *static_cast<const DWORD*>(pvAttribute) : 0, hWnd, GetWindowClass(hWnd).c_str(), hr);
+        HandleEffects(hWnd);
+        return (dwAttribute == DWMWA_SYSTEMBACKDROP_TYPE) ? hr : S_OK;
+    }
+
     if ((dwAttribute == DWMWA_SYSTEMBACKDROP_TYPE || dwAttribute == DWMWA_USE_HOSTBACKDROPBRUSH) && g_settings.BgType != g_settings.Default)
     {
         if (g_settings.BgType == g_settings.AccentBlurBehind || g_settings.BgType == g_settings.TransparentGradient)
@@ -943,7 +997,7 @@ HRESULT WINAPI HookedDwmSetWindowAttribute(HWND hWnd, DWORD dwAttribute, LPCVOID
 
 HRESULT WINAPI HookedDwmExtendFrameIntoClientArea(HWND hWnd, const MARGINS* pMarInset)
 {
-    if(!IsWindowEligible(hWnd))
+    if(BandMode() || !IsWindowEligible(hWnd))
         [[clang::musttail]]return DwmExtendFrameIntoClientArea_orig(hWnd, pMarInset);
 
     if (g_GateToFolderWindows && pMarInset) {
@@ -5368,8 +5422,11 @@ VOID DwmMakeWindowTransparent(HWND hwnd)
 
 VOID EnableBlurBehind(HWND hWnd)
 {
-    // Does not interfere with the Windows Terminal, GameBar overlay
-    if(!(IsWindowClass(hWnd, L"CASCADIA_HOSTING_WINDOW_CLASS") || IsWindowClass(hWnd, L"ApplicationFrameWindow")))
+    // Does not interfere with the Windows Terminal, GameBar overlay.
+    // Local 1.8.2.3: the plain tint does go on ApplicationFrameWindow (ApplicationFrameHost.exe, the
+    // frame of Settings and other UWP apps), whose Mica it replaces.
+    BOOL skipFrameHost = IsWindowClass(hWnd, L"ApplicationFrameWindow") && g_settings.BgType != g_settings.TransparentGradient;
+    if(!(IsWindowClass(hWnd, L"CASCADIA_HOSTING_WINDOW_CLASS") || skipFrameHost))
     {
         ACCENT_POLICY accentPolicy = {};
         WINCOMPATTRDATA winCompositionAttrib = {};
@@ -5492,8 +5549,12 @@ VOID NewWindowShown(HWND hWnd)
 {
     if(!IsWindowEligible(hWnd))
         return;
-    //else
-        //Wh_Log(L"Eligible window: %p", hWnd);
+    if (BandMode()) {
+        Wh_Log(L"window %p [%s]: band mode, DWM effects skipped", hWnd, GetWindowClass(hWnd).c_str());
+        return;
+    }
+    if (g_WucBackdropsEnabled)
+        Wh_Log(L"window %p [%s]: plain accent applied", hWnd, GetWindowClass(hWnd).c_str());
     if (g_GateToFolderWindows) {
         AcquireSRWLockExclusive(&g_folderLock);
         g_folderWnds[hWnd].touched = TRUE;
@@ -5507,7 +5568,409 @@ VOID DwmExpandFrameIntoClientAreaHook() {
 }
 
 VOID DwmSetWindowAttributeHook() {
-    WindhawkUtils::SetFunctionHook(DwmSetWindowAttribute, HookedDwmSetWindowAttribute, &DwmSetWindowAttribute_orig); 
+    WindhawkUtils::SetFunctionHook(DwmSetWindowAttribute, HookedDwmSetWindowAttribute, &DwmSetWindowAttribute_orig);
+}
+
+// ---------------------------------------------------------------------------------------------
+// In-process system backdrops (local 1.8.2.3, plain tint only, never in explorer.exe).
+// WinAppSDK MicaController / DesktopAcrylicController (wuceffectsi.dll, used by XAML MicaBackdrop /
+// DesktopAcrylicBackdrop, e.g. the new Notepad) and WinUI 2 BackdropMaterial (UWP apps) do not use
+// DWMWA_SYSTEMBACKDROP_TYPE: they build a Windows.UI.Composition effect brush whose named sources are
+// "BlurredWallpaperBackdrop" (Mica) or "HostBackdrop" (Acrylic), cross-faded through "source1" /
+// "source2", and hand it to a system SpriteVisual behind the content. The DWM accent cannot show
+// through that brush, so the mod hooks ISpriteVisual::put_Brush in dcomp.dll:
+//   - a Mica brush is replaced by no brush, so the window's own plain accent (DWM) shows through;
+//   - an Acrylic brush (also flyouts/popups that carry no DWM accent) is replaced by a solid
+//     colour brush in the plain tint colour.
+// The vtable is read from a throw-away compositor created on a short-lived worker thread with its
+// own DispatcherQueue, once a XAML/backdrop module is loaded (or at once in ApplicationFrameHost).
+// ---------------------------------------------------------------------------------------------
+typedef HRESULT (STDMETHODCALLTYPE *WucPutBrush_t)(void* self, void* brush);
+typedef HRESULT (STDMETHODCALLTYPE *WucGetSourceParameter_t)(void* self, HSTRING name, void** result);
+typedef HRESULT (STDMETHODCALLTYPE *WucGetCompositor_t)(void* self, void** result);
+struct WucColor { BYTE A, R, G, B; };
+typedef HRESULT (STDMETHODCALLTYPE *WucCreateColorBrushWithColor_t)(void* self, WucColor color, void** result);
+typedef HRESULT (STDMETHODCALLTYPE *WucCreateSpriteVisual_t)(void* self, void** result);
+typedef HRESULT (STDMETHODCALLTYPE *WucShutdownQueueAsync_t)(void* self, void** result);
+typedef HRESULT (STDMETHODCALLTYPE *WucGetStatus_t)(void* self, INT* status);
+
+// Vtable slots (IInspectable = 6): ISpriteVisual put_Brush 7; ICompositionEffectBrush GetSourceParameter 6;
+// ICompositionObject get_Compositor 6; ICompositor CreateColorBrushWithColor 8, CreateSpriteVisual 22;
+// IDispatcherQueueController ShutdownQueueAsync 7; IAsyncInfo get_Status 7.
+static const IID IID_WucCompositor          = {0xB403CA50, 0x7F8C, 0x4E83, {0x98, 0x5F, 0xCC, 0x45, 0x06, 0x00, 0x36, 0xD8}};
+static const IID IID_WucSpriteVisual        = {0x08E05581, 0x1AD1, 0x4F97, {0x97, 0x57, 0x40, 0x2D, 0x76, 0xE4, 0x23, 0x3B}};
+static const IID IID_WucEffectBrush         = {0xBF7F795E, 0x83CC, 0x44BF, {0xA4, 0x47, 0x3E, 0x3C, 0x07, 0x17, 0x89, 0xEC}};
+static const IID IID_WucCompositionObject   = {0xBCB4AD45, 0x7609, 0x4550, {0x93, 0x4F, 0x16, 0x00, 0x2A, 0x68, 0xFD, 0xED}};
+static const IID IID_WucDispatcherQueueCtrl = {0x22F34E66, 0x50DB, 0x4E36, {0xA9, 0x8D, 0x61, 0xC0, 0x1B, 0x38, 0x4D, 0x20}};
+static const IID IID_WucAsyncInfo           = {0x00000036, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
+template <typename F> static F WucVt(void* p, int slot) { return reinterpret_cast<F>((*reinterpret_cast<void***>(p))[slot]); }
+
+typedef HRESULT (WINAPI *WucWindowsCreateString_t)(PCWSTR, UINT32, HSTRING*);
+typedef HRESULT (WINAPI *WucWindowsDeleteString_t)(HSTRING);
+typedef HRESULT (WINAPI *WucRoActivateInstance_t)(HSTRING, IInspectable**);
+typedef HRESULT (WINAPI *WucRoInitialize_t)(INT);
+typedef void (WINAPI *WucRoUninitialize_t)();
+struct WucDQOptions { DWORD dwSize; INT threadType; INT apartmentType; };
+typedef HRESULT (WINAPI *WucCreateDispatcherQueueController_t)(WucDQOptions, void**);
+
+WucWindowsDeleteString_t g_WucDeleteString = nullptr;
+HSTRING g_hsWallpaper = nullptr, g_hsHost = nullptr, g_hsSource1 = nullptr, g_hsSource2 = nullptr;
+WucPutBrush_t WucPutBrush_orig = nullptr;
+std::atomic<int> g_wucState{0};          // 0 not started, 1 probing, 2 done (hooked or given up)
+HANDLE g_wucThread = nullptr;
+BOOL g_WucBackdropsEnabled = FALSE;      // plain tint outside explorer.exe
+INT g_WucOpaqueBelowEpx = 0;             // process rule: see-through band height, 0 = whole window
+BOOL g_WucClearPageBase = FALSE;         // systemsettings.exe / applicationframehost.exe
+static const IID IID_WucColorBrush = {0x2B264C5E, 0xBF35, 0x4831, {0x86, 0x42, 0xCF, 0x70, 0xC2, 0x0F, 0xFF, 0x2F}};
+typedef HRESULT (STDMETHODCALLTYPE *WucGetColor_t)(void* self, WucColor* result);
+
+enum WucBrushKind { WucNone = 0, WucMica = 1, WucAcrylic = 2 };
+
+static INT WucClassifyBrush(IUnknown* brush, INT depth)
+{
+    void* eff = nullptr;
+    if (!brush || FAILED(brush->QueryInterface(IID_WucEffectBrush, &eff)) || !eff)
+        return WucNone;
+    auto getSrc = WucVt<WucGetSourceParameter_t>(eff, 6);
+    INT kind = WucNone;
+    auto probe = [&](HSTRING name) -> IUnknown* {
+        void* src = nullptr;
+        if (name && SUCCEEDED(getSrc(eff, name, &src)) && src)
+            return static_cast<IUnknown*>(src);
+        return nullptr;
+    };
+    if (IUnknown* s = probe(g_hsWallpaper)) { s->Release(); kind = WucMica; }
+    else if (IUnknown* s2 = probe(g_hsHost)) { s2->Release(); kind = WucAcrylic; }
+    if (kind == WucNone && depth < 3) {
+        for (HSTRING name : {g_hsSource1, g_hsSource2}) {
+            if (IUnknown* s = probe(name)) {
+                INT k = WucClassifyBrush(s, depth + 1);
+                s->Release();
+                if (k == WucMica) { kind = WucMica; break; }
+                if (k == WucAcrylic) kind = WucAcrylic;
+            }
+        }
+    }
+    static_cast<IUnknown*>(eff)->Release();
+    return kind;
+}
+
+// Linear gradient in absolute (visual pixel) units with a 1 px hard edge at the band height:
+// transparent above (clamped), opaque Mica base colour below (clamped). Vtable slots:
+// ICompositor4 CreateColorGradientStopWithOffsetAndColor 7, CreateLinearGradientBrush 8;
+// ICompositionGradientBrush get_ColorStops 10; ICompositionGradientBrush2 put_MappingMode 7;
+// ICompositionLinearGradientBrush put_EndPoint 7, put_StartPoint 9; IVector<T> Append 13.
+struct WucFloat2 { FLOAT X, Y; };
+typedef HRESULT (STDMETHODCALLTYPE *WucCreateStop_t)(void* self, FLOAT offset, WucColor color, void** result);
+typedef HRESULT (STDMETHODCALLTYPE *WucCreateLinear_t)(void* self, void** result);
+typedef HRESULT (STDMETHODCALLTYPE *WucGetPtr_t)(void* self, void** result);
+typedef HRESULT (STDMETHODCALLTYPE *WucPutInt_t)(void* self, INT value);
+typedef HRESULT (STDMETHODCALLTYPE *WucPutFloat2_t)(void* self, WucFloat2 value);
+typedef HRESULT (STDMETHODCALLTYPE *WucAppend_t)(void* self, void* item);
+static const IID IID_WucCompositor4          = {0xAE47E78A, 0x7910, 0x4425, {0xA4, 0x82, 0xA0, 0x5B, 0x75, 0x8A, 0xDC, 0xE9}};
+static const IID IID_WucGradientBrush        = {0x1D9709E0, 0xFFC6, 0x4C0E, {0xA9, 0xAB, 0x34, 0x14, 0x4D, 0x4C, 0x90, 0x98}};
+static const IID IID_WucGradientBrush2       = {0x899DD5A1, 0xB4C7, 0x4B33, {0xA1, 0xB6, 0x26, 0x4A, 0xDD, 0xC2, 0x6D, 0x10}};
+static const IID IID_WucLinearGradientBrush  = {0x983BC519, 0xA9DB, 0x413C, {0xA2, 0xD8, 0x2A, 0x90, 0x56, 0xFC, 0x52, 0x5E}};
+
+static void* WucQI(void* p, const IID& iid)
+{
+    void* out = nullptr;
+    if (!p || FAILED(static_cast<IUnknown*>(p)->QueryInterface(iid, &out)))
+        return nullptr;
+    return out;
+}
+static void WucRelease(void* p) { if (p) static_cast<IUnknown*>(p)->Release(); }
+
+static WucColor WucTintColor()
+{
+    COLORREF c = g_settings.AccentBlurBehindClr; // AABBGGRR
+    return WucColor{ (BYTE)(c >> 24), (BYTE)(c & 0xFF), (BYTE)((c >> 8) & 0xFF), (BYTE)((c >> 16) & 0xFF) };
+}
+
+// Solid colour brush from the visual's own compositor (nullptr on failure).
+static void* WucCreateSolidBrush(void* visual, WucColor color)
+{
+    void* result = nullptr;
+    void* obj = WucQI(visual, IID_WucCompositionObject);
+    void* comp = nullptr;
+    if (obj && SUCCEEDED(WucVt<WucGetCompositor_t>(obj, 6)(obj, &comp)) && comp) {
+        void* icomp = WucQI(comp, IID_WucCompositor);
+        if (icomp && FAILED(WucVt<WucCreateColorBrushWithColor_t>(icomp, 8)(icomp, color, &result)))
+            result = nullptr;
+        WucRelease(icomp);
+        WucRelease(comp);
+    }
+    WucRelease(obj);
+    return result;
+}
+
+static void* WucCreateBandBrush(void* visual)
+{
+    void* result = nullptr;
+    void* obj = WucQI(visual, IID_WucCompositionObject);
+    void* comp = nullptr;
+    if (obj && SUCCEEDED(WucVt<WucGetCompositor_t>(obj, 6)(obj, &comp)) && comp) {
+        void* c4 = WucQI(comp, IID_WucCompositor4);
+        void* linear = nullptr;
+        if (c4 && SUCCEEDED(WucVt<WucCreateLinear_t>(c4, 8)(c4, &linear)) && linear) {
+            void* grad = WucQI(linear, IID_WucGradientBrush);
+            void* grad2 = WucQI(linear, IID_WucGradientBrush2);
+            void* lin = WucQI(linear, IID_WucLinearGradientBrush);
+            void* stops = nullptr;
+            BOOL ok = grad && grad2 && lin && SUCCEEDED(WucVt<WucGetPtr_t>(grad, 10)(grad, &stops)) && stops;
+            if (ok) {
+                // 1.8.2.5: band mode leaves the DWM side alone (no accent), so the band itself is
+                // painted in the plain tint colour; below it the opaque Mica base colour.
+                BYTE base = g_IsSysThemeDarkMode ? 0x20 : 0xF3; // Mica base / fallback colour
+                WucColor clear = WucTintColor();
+                WucColor opaque = { 0xFF, base, base, base };
+                void* s0 = nullptr; void* s1 = nullptr;
+                ok = SUCCEEDED(WucVt<WucCreateStop_t>(c4, 7)(c4, 0.0f, clear, &s0)) && s0
+                  && SUCCEEDED(WucVt<WucCreateStop_t>(c4, 7)(c4, 1.0f, opaque, &s1)) && s1
+                  && SUCCEEDED(WucVt<WucAppend_t>(stops, 13)(stops, s0))
+                  && SUCCEEDED(WucVt<WucAppend_t>(stops, 13)(stops, s1));
+                WucRelease(s0); WucRelease(s1);
+                FLOAT h = (FLOAT)MulDiv(g_WucOpaqueBelowEpx, (INT)g_Dpi, USER_DEFAULT_SCREEN_DPI);
+                ok = ok && SUCCEEDED(WucVt<WucPutInt_t>(grad2, 7)(grad2, 1 /* Absolute */))
+                        && SUCCEEDED(WucVt<WucPutFloat2_t>(lin, 9)(lin, WucFloat2{0.0f, h}))
+                        && SUCCEEDED(WucVt<WucPutFloat2_t>(lin, 7)(lin, WucFloat2{0.0f, h + 1.0f}));
+            }
+            WucRelease(stops); WucRelease(lin); WucRelease(grad2); WucRelease(grad);
+            if (ok)
+                result = linear;
+            else
+                WucRelease(linear);
+        }
+        WucRelease(c4);
+        WucRelease(comp);
+    }
+    WucRelease(obj);
+    return result;
+}
+
+// 1.8.2.5: opaque "page base" greys that UWP Settings / ApplicationFrameHost paint once Mica is gone
+// (measured ~#1C1C22 on screen). Matched only in systemsettings.exe and applicationframehost.exe.
+static BOOL WucIsPageBaseGrey(WucColor c)
+{
+    if (c.A != 0xFF)
+        return FALSE;
+    BYTE mx = std::max({c.R, c.G, c.B}), mn = std::min({c.R, c.G, c.B});
+    return mn >= 0x18 && mx <= 0x26 && (mx - mn) <= 8;
+}
+
+std::atomic<LONG> g_wucLogBudget{200}; // caps the per-brush diagnostics per process
+
+HRESULT STDMETHODCALLTYPE HookedWucPutBrush(void* self, void* brush)
+{
+    if (!brush || g_unloading.load(std::memory_order_relaxed))
+        return WucPutBrush_orig(self, brush);
+
+    INT kind = WucClassifyBrush(static_cast<IUnknown*>(brush), 0);
+    if (kind == WucMica) {
+        if (g_WucOpaqueBelowEpx > 0) {
+            // Band mode (e.g. Notepad): plain tint in the top band, opaque Mica base below.
+            if (void* band = WucCreateBandBrush(self)) {
+                HRESULT hr = WucPutBrush_orig(self, band);
+                WucRelease(band);
+                Wh_Log(L"backdrops: Mica brush on visual %p -> band brush (%d epx), hr=0x%08X", self, g_WucOpaqueBelowEpx, hr);
+                if (SUCCEEDED(hr))
+                    return hr;
+            }
+            // Never leave the page see-through: fall back to the opaque base colour.
+            BYTE base = g_IsSysThemeDarkMode ? 0x20 : 0xF3;
+            if (void* solid = WucCreateSolidBrush(self, WucColor{0xFF, base, base, base})) {
+                HRESULT hr = WucPutBrush_orig(self, solid);
+                WucRelease(solid);
+                Wh_Log(L"backdrops: band brush failed on visual %p -> opaque base, hr=0x%08X", self, hr);
+                if (SUCCEEDED(hr))
+                    return hr;
+            }
+            Wh_Log(L"backdrops: band and base brushes failed on visual %p, Mica kept", self);
+            return WucPutBrush_orig(self, brush);
+        }
+        // Whole-window mode: a fully transparent colour brush (not "no brush", which some XAML
+        // hosts treat as missing content), so the window's DWM plain accent shows through.
+        if (void* clear = WucCreateSolidBrush(self, WucColor{0, 0, 0, 0})) {
+            HRESULT hr = WucPutBrush_orig(self, clear);
+            WucRelease(clear);
+            Wh_Log(L"backdrops: Mica brush on visual %p -> transparent brush, hr=0x%08X", self, hr);
+            if (SUCCEEDED(hr))
+                return hr;
+        }
+        Wh_Log(L"backdrops: Mica brush on visual %p -> no brush", self);
+        return WucPutBrush_orig(self, nullptr);
+    }
+    if (kind == WucAcrylic) {
+        // Solid plain-tint brush (flyouts/popups carry no DWM accent); on failure: no brush.
+        HRESULT hr = E_FAIL;
+        if (void* solid = WucCreateSolidBrush(self, WucTintColor())) {
+            hr = WucPutBrush_orig(self, solid);
+            WucRelease(solid);
+        }
+        Wh_Log(L"backdrops: Acrylic brush on visual %p -> plain tint, hr=0x%08X", self, hr);
+        return SUCCEEDED(hr) ? hr : WucPutBrush_orig(self, nullptr);
+    }
+
+    // Settings / frame host: opaque page-base greys become transparent (whole-window mode only).
+    if (g_WucClearPageBase && g_WucOpaqueBelowEpx == 0) {
+        void* cb = WucQI(brush, IID_WucColorBrush);
+        if (cb) {
+            WucColor c = {};
+            BOOL grey = SUCCEEDED(WucVt<WucGetColor_t>(cb, 6)(cb, &c)) && WucIsPageBaseGrey(c);
+            WucRelease(cb);
+            if (g_wucLogBudget.fetch_sub(1) > 0)
+                Wh_Log(L"backdrops: colour brush #%02X%02X%02X%02X on visual %p%s", c.A, c.R, c.G, c.B, self, grey ? L" -> transparent" : L"");
+            if (grey) {
+                if (void* clear = WucCreateSolidBrush(self, WucColor{0, 0, 0, 0})) {
+                    HRESULT hr = WucPutBrush_orig(self, clear);
+                    WucRelease(clear);
+                    if (SUCCEEDED(hr))
+                        return hr;
+                }
+            }
+        }
+    }
+    return WucPutBrush_orig(self, brush);
+}
+static DWORD WINAPI WucProbeThread(LPVOID)
+{
+    HMODULE hCombase = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE hCoreMsg = LoadLibraryExW(L"CoreMessaging.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto pCreateString = hCombase ? (WucWindowsCreateString_t)GetProcAddress(hCombase, "WindowsCreateString") : nullptr;
+    g_WucDeleteString = hCombase ? (WucWindowsDeleteString_t)GetProcAddress(hCombase, "WindowsDeleteString") : nullptr;
+    auto pActivate = hCombase ? (WucRoActivateInstance_t)GetProcAddress(hCombase, "RoActivateInstance") : nullptr;
+    auto pRoInit = hCombase ? (WucRoInitialize_t)GetProcAddress(hCombase, "RoInitialize") : nullptr;
+    auto pRoUninit = hCombase ? (WucRoUninitialize_t)GetProcAddress(hCombase, "RoUninitialize") : nullptr;
+    auto pCreateDQC = hCoreMsg ? (WucCreateDispatcherQueueController_t)GetProcAddress(hCoreMsg, "CreateDispatcherQueueController") : nullptr;
+    if (!pCreateString || !g_WucDeleteString || !pActivate || !pRoInit || !pRoUninit || !pCreateDQC) {
+        Wh_Log(L"backdrops: WinRT entry points missing");
+        g_wucState.store(2);
+        return 0;
+    }
+
+    auto mk = [&](LPCWSTR s) { HSTRING h = nullptr; pCreateString(s, (UINT32)wcslen(s), &h); return h; };
+    g_hsWallpaper = mk(L"BlurredWallpaperBackdrop");
+    g_hsHost = mk(L"HostBackdrop");
+    g_hsSource1 = mk(L"source1");
+    g_hsSource2 = mk(L"source2");
+
+    void* putBrush = nullptr;
+    HRESULT hrInit = pRoInit(0 /* RO_INIT_SINGLETHREADED */);
+    WucDQOptions opts = { sizeof(WucDQOptions), 2 /* DQTYPE_THREAD_CURRENT */, 0 /* DQTAT_COM_NONE */ };
+    void* dqc = nullptr;
+    if (SUCCEEDED(pCreateDQC(opts, &dqc)) && dqc) {
+        HSTRING cls = mk(L"Windows.UI.Composition.Compositor");
+        IInspectable* inst = nullptr;
+        if (cls && SUCCEEDED(pActivate(cls, &inst)) && inst) {
+            void* comp = nullptr;
+            if (SUCCEEDED(inst->QueryInterface(IID_WucCompositor, &comp)) && comp) {
+                void* sprite = nullptr;
+                if (SUCCEEDED(WucVt<WucCreateSpriteVisual_t>(comp, 22)(comp, &sprite)) && sprite) {
+                    void* isv = nullptr;
+                    if (SUCCEEDED(static_cast<IUnknown*>(sprite)->QueryInterface(IID_WucSpriteVisual, &isv)) && isv) {
+                        putBrush = (*reinterpret_cast<void***>(isv))[7];
+                        static_cast<IUnknown*>(isv)->Release();
+                    }
+                    static_cast<IUnknown*>(sprite)->Release();
+                }
+                static_cast<IUnknown*>(comp)->Release();
+            }
+            inst->Release();
+        }
+        if (cls) g_WucDeleteString(cls);
+
+        // A thread-current DispatcherQueue must be shut down before its thread ends.
+        void* ctrl = nullptr;
+        if (SUCCEEDED(static_cast<IUnknown*>(dqc)->QueryInterface(IID_WucDispatcherQueueCtrl, &ctrl)) && ctrl) {
+            void* action = nullptr;
+            if (SUCCEEDED(WucVt<WucShutdownQueueAsync_t>(ctrl, 7)(ctrl, &action)) && action) {
+                void* info = nullptr;
+                if (SUCCEEDED(static_cast<IUnknown*>(action)->QueryInterface(IID_WucAsyncInfo, &info)) && info) {
+                    DWORD start = GetTickCount();
+                    INT status = 0;
+                    while (SUCCEEDED(WucVt<WucGetStatus_t>(info, 7)(info, &status)) && status == 0 && GetTickCount() - start < 2000) {
+                        MSG msg;
+                        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    }
+                    static_cast<IUnknown*>(info)->Release();
+                }
+                static_cast<IUnknown*>(action)->Release();
+            }
+            static_cast<IUnknown*>(ctrl)->Release();
+        }
+        static_cast<IUnknown*>(dqc)->Release();
+    }
+    if (SUCCEEDED(hrInit))
+        pRoUninit();
+
+    if (putBrush && !g_unloading.load()) {
+        if (Wh_SetFunctionHook(putBrush, (void*)HookedWucPutBrush, (void**)&WucPutBrush_orig) && Wh_ApplyHookOperations())
+            Wh_Log(L"backdrops: ISpriteVisual::put_Brush hooked");
+        else
+            Wh_Log(L"backdrops: hooking put_Brush failed");
+    } else {
+        Wh_Log(L"backdrops: no compositor vtable");
+    }
+    g_wucState.store(2);
+    return 0;
+}
+
+// TRUE when the calling thread owns the loader lock (waiting for a new thread would deadlock).
+static BOOL WucHoldsLoaderLock()
+{
+    #ifdef _WIN64
+        BYTE* peb = reinterpret_cast<BYTE*>(__readgsqword(0x60));
+        RTL_CRITICAL_SECTION* lock = *reinterpret_cast<RTL_CRITICAL_SECTION**>(peb + 0x110);
+    #else
+        BYTE* peb = reinterpret_cast<BYTE*>(__readfsdword(0x30));
+        RTL_CRITICAL_SECTION* lock = *reinterpret_cast<RTL_CRITICAL_SECTION**>(peb + 0xA0);
+    #endif
+    return !lock || lock->OwningThread == reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(GetCurrentThreadId()));
+}
+
+static VOID WucStartProbe(BOOL wait)
+{
+    int expected = 0;
+    if (!g_WucBackdropsEnabled || g_unloading.load() || !g_wucState.compare_exchange_strong(expected, 1))
+        return;
+    Wh_Log(L"backdrops: probing compositor (wait=%d)", wait);
+    g_wucThread = CreateThread(nullptr, 0, WucProbeThread, nullptr, 0, nullptr);
+    if (!g_wucThread) {
+        g_wucState.store(2);
+        return;
+    }
+    // Wait (bounded) so the hook is in place before the app builds its first backdrop brush.
+    if (wait && !WucHoldsLoaderLock())
+        WaitForSingleObject(g_wucThread, 3000);
+}
+
+static BOOL WucBackdropModuleLoaded()
+{
+    return GetModuleHandleW(L"wuceffectsi.dll") || GetModuleHandleW(L"Windows.UI.Xaml.dll") || GetModuleHandleW(L"Microsoft.UI.Xaml.dll");
+}
+
+static decltype(&LoadLibraryExW) LoadLibraryExW_orig = nullptr;
+HMODULE WINAPI HookedLoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags)
+{
+    HMODULE h = LoadLibraryExW_orig(lpLibFileName, hFile, dwFlags);
+    if (h && g_wucState.load(std::memory_order_relaxed) == 0
+        && !(dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))
+        && WucBackdropModuleLoaded())
+        WucStartProbe(TRUE);
+    return h;
+}
+
+VOID WucBackdropHooks()
+{
+    HMODULE hKernelBase = GetModuleHandleW(L"kernelbase.dll");
+    void* pLoadLibraryExW = hKernelBase ? (void*)GetProcAddress(hKernelBase, "LoadLibraryExW") : nullptr;
+    if (pLoadLibraryExW)
+        Wh_SetFunctionHook(pLoadLibraryExW, (void*)HookedLoadLibraryExW, (void**)&LoadLibraryExW_orig);
 }
 
 HRESULT WINAPI HookedGetThemeTransitionDuration(HTHEME hTheme, INT iPartId, INT iStateIdFrom, INT iStateIdTo, INT iPropId, DWORD *pdwDuration)
@@ -6727,7 +7190,17 @@ VOID ApplyHooks()
     if (g_settings.BgType != g_settings.Default) {
         DwmSetWindowAttributeHook();
         DwmExpandFrameIntoClientAreaHook();
-    }        
+    }
+    // Plain tint: also neutralise in-process WinUI/UWP Mica and Acrylic. Never in explorer.exe,
+    // whose taskbar, Start and XAML islands share the process with the folder windows.
+    if (g_settings.BgType == g_settings.TransparentGradient && !g_GateToFolderWindows) {
+        g_WucBackdropsEnabled = TRUE;
+        std::wstring proc = GetCurrProcStr();
+        g_WucClearPageBase = (proc == L"systemsettings.exe" || proc == L"applicationframehost.exe");
+        Wh_Log(L"plain tint in %s: band %d epx%s", proc.c_str(), g_WucOpaqueBelowEpx,
+               g_WucClearPageBase ? L", page-base greys cleared" : L"");
+        WucBackdropHooks();
+    }
 }
 
 // Normalizes a path: flips slashes, trims trailing slashes, lowercases.
@@ -6872,6 +7345,7 @@ VOID LoadWindowProcessRules()
                 g_settings.BgType = g_settings.Default;
 
             g_settings.AccentBlurBehindClr = GetColorSetting(WindhawkUtils::StringSetting(Wh_GetStringSetting(L"RuledPrograms[%d].BackgroundEffects.AccentBlurBehind", i)));
+            g_WucOpaqueBelowEpx = std::clamp(Wh_GetIntSetting(L"RuledPrograms[%d].BackgroundEffects.OpaqueBelow", i), 0, 2000);
             
             break;
         }
@@ -6951,6 +7425,10 @@ VOID Wh_ModAfterInit()
     BOOL isInitialThread = *(USHORT*)((BYTE*)NtCurrentTeb() + OFFSET_SAME_TEB_FLAGS) & 0x0400;
     if (!isInitialThread)
         ApplyForExistingWindows();
+
+    // XAML already loaded (mod loaded into a running app), or the UWP frame host: probe now, async.
+    if (g_WucBackdropsEnabled && (WucBackdropModuleLoaded() || GetCurrProcStr() == L"applicationframehost.exe"))
+        WucStartProbe(FALSE);
 }
 
 // Hooks are still installed here: make every hook pass through first, then undo the window effects.
@@ -6981,6 +7459,12 @@ VOID Wh_ModUninit(VOID)
 
     if (g_settings.SetSystemColors)
         RevertSysColors();
+
+    if (g_wucThread) {
+        WaitForSingleObject(g_wucThread, 5000);
+        CloseHandle(g_wucThread);
+        g_wucThread = nullptr;
+    }
 
     for (size_t i = 0; i < g_themeCachedDefaultSysColorBrushes.size(); i++) {
         HBRUSH& brushCustom = g_themeCachedCustomSysColorBrushes[i];

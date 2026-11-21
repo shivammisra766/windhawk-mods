@@ -1,5 +1,5 @@
 ﻿$s = $PSScriptRoot
-$id = 'local@panel-split'; $ver = '1.15'; $serial = '400019'
+$id = 'local@panel-split'; $ver = '1.16'; $serial = '400020'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $t = [IO.File]::ReadAllText("$s\$id.wh.cpp", $utf8)
 $comp = 'C:\Program Files\Windhawk\Compiler'

@@ -60,8 +60,20 @@ void PlaceBar() {
     abd.rc.bottom = abd.rc.top + height;
     SHAppBarMessage(ABM_SETPOS, &abd);
     // Placement must never bring the bar back over a fullscreen app.
+    const bool show = !g_fullscreen && !IsWindowVisible(g_hwnd);
     SetWindowPos(g_hwnd, HWND_TOPMOST, abd.rc.left, abd.rc.top, abd.rc.right - abd.rc.left,
-                 abd.rc.bottom - abd.rc.top, SWP_NOACTIVATE | (g_fullscreen ? 0 : SWP_SHOWWINDOW));
+                 abd.rc.bottom - abd.rc.top, SWP_NOACTIVATE);
+    if (show) {
+        // Draw first, then show: a layered window keeps what it was last given, so showing it before the
+        // new frame would flash the bar as it was when it hid (another app's title, a stale tray). At start
+        // (no island yet, so its width is unknown) there is nothing drawn to flash: the first paint follows.
+        if (g_isHwnd) {
+            ReadForeground();
+            InvalidateAll();
+            Paint();
+        }
+        ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    }
     IslandMoved();
 }
 
@@ -131,7 +143,7 @@ void UpdateFullscreen() {
         ShowWindow(g_hwnd, SW_HIDE);
         // Forget the pointer and a half-open island, so it does not come back expanded.
         g_tracking = false;
-        g_hoverId = H_none;
+        ResetHover();
         IslandReset();
         g_clock.Sleep();
         g_lastFrame = 0;
@@ -152,7 +164,7 @@ void SetHidden(bool hide) {
     if (hide) {
         ShowWindow(g_hwnd, SW_HIDE);
         g_tracking = false;
-        g_hoverId = H_none;
+        ResetHover();
         IslandReset();
         g_clock.Sleep();
         g_lastFrame = 0;

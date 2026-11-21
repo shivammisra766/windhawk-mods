@@ -2,7 +2,7 @@
 // @id              parallax-wallpaper-idle
 // @name            Parallax Wallpaper (idle-efficient fork)
 // @description     Local fork of parallax-wallpaper 0.9.2: no timers while nothing moves, raw-input wake, pauses behind maximized windows
-// @version         0.9.2.1
+// @version         0.9.2.2
 // @author          HaVeN80
 // @github          https://github.com/haven80
 // @license         MIT
@@ -29,14 +29,15 @@ graphics driver problem cannot take the shell down with it.
 
 | Preset | Character | Horizontal / vertical travel | Approx. settling time | Dead zone |
 |---|---|---|---|---|
-| Elegance | Subtle and restrained | 14 / 8 px | 750 ms | 3% |
-| Silk | Soft and floating | 22 / 12 px | 1050 ms | 4% |
-| Depth | More noticeable, with a quicker response | 32 / 18 px | 850 ms | 2% |
-| Cinema | Broad and slow | 42 / 24 px | 1350 ms | 5% |
+| Elegance | Subtle and restrained | 14 / 8 px | 450 ms | 3% |
+| Silk | Soft and floating | 22 / 12 px | 650 ms | 4% |
+| Depth | More noticeable, with a quicker response | 32 / 18 px | 450 ms | 2% |
+| Cinema | Broad and slow | 42 / 24 px | 850 ms | 5% |
 
 Travel is the maximum distance in each direction. Settling time is approximately
 how long the critically damped motion takes to reach 95% of a suddenly changed
-target from rest. Actual motion depends on the cursor trajectory.
+target from rest. Actual motion depends on the cursor trajectory. (Local 0.9.2.2:
+settling times shortened to match the desktop's shared motion, 750 -> 450 ms.)
 
 Start with **Elegance**, **Floating dead zone = -1**, manual customization off,
 **Subpixel motion** on, **HDR color management** on, and **Frame rate limit = 0**
@@ -198,7 +199,7 @@ updates; unrecognized layouts are left untouched.
 - strengthY: 25
   $name: Vertical travel (pixels)
   $description: Range 0 to 150. Used only when manual customization is enabled.
-- responseMs: 750
+- responseMs: 450
   $name: Approximate settling time (ms)
   $description: Range 200 to 2500. Time to reach approximately 95% of a new target, used only in manual mode.
 - opposite: true
@@ -257,7 +258,7 @@ updates; unrecognized layouts are left untouched.
       $name: Horizontal travel (pixels)
     - strengthY: 25
       $name: Vertical travel (pixels)
-    - responseMs: 750
+    - responseMs: 450
       $name: Approximate settling time (ms)
     - direction: inherit
       $name: Direction
@@ -425,7 +426,7 @@ bool SameStamp(const FILETIME& a, const FILETIME& b) {
 }
 
 struct Options {
-    int x = 14, y = 8, response = 750;
+    int x = 14, y = 8, response = 450;
     double threshold = 0.06;  // 3% screen displacement in [-1, 1] coordinates.
     bool enabled = true, opposite = true;
     bool perspective = false, perspectiveAutoZoom = true;
@@ -792,17 +793,17 @@ Options Preset(const std::wstring& name) {
     if (name == L"silk") {
         options.x = 22;
         options.y = 12;
-        options.response = 1050;
+        options.response = 650;
         options.threshold = 0.08;
     } else if (name == L"depth") {
         options.x = 32;
         options.y = 18;
-        options.response = 850;
+        options.response = 450;
         options.threshold = 0.04;
     } else if (name == L"cinema") {
         options.x = 42;
         options.y = 24;
-        options.response = 1350;
+        options.response = 850;
         options.threshold = 0.10;
     }
     return options;  // Elegance also covers missing or unknown values.
@@ -1829,7 +1830,8 @@ void SpringAxis(double& position,
                 double target,
                 double omega,
                 double dt,
-                double limit) {
+                double limit,
+                double settle) {
     // Exact solution of the critically damped spring for a constant target.
     double offset = position - target;
     double c = velocity + omega * offset;
@@ -1840,7 +1842,9 @@ void SpringAxis(double& position,
         position = std::clamp(position, -limit, limit);
         velocity = 0;
     }
-    if (std::abs(position - target) < 0.001 && std::abs(velocity) < 0.005) {
+    // Settle (and let the frame clock stop) once the rest is invisible: 0.1 px for travel, 0.002 for
+    // the normalized tilt axes (shared motion spec); 0.9.2.1 ran on to 0.001 px, about 0.4 s longer.
+    if (std::abs(position - target) < settle && std::abs(velocity) < settle * 10) {
         position = target;
         velocity = 0;
     }
@@ -1850,18 +1854,18 @@ bool Advance(Pane& pane, double elapsed) {
     double omega = 4.744 / (pane.options.response / 1000.0);
     // Avoid a jump after a long stall or suspend; normal frame-rate changes
     // remain time-based.
-    double dt = std::clamp(elapsed, 0.0, 50.0) / 1000.0;
+    double dt = std::clamp(elapsed, 0.0, 32.0) / 1000.0;
     SpringAxis(pane.x, pane.vx, sign * pane.acceptedX * pane.options.x, omega,
-               dt, pane.options.x);
+               dt, pane.options.x, 0.1);
     SpringAxis(pane.y, pane.vy, sign * pane.acceptedY * pane.options.y, omega,
-               dt, pane.options.y);
+               dt, pane.options.y, 0.1);
     bool perspective = UsesPerspective(pane);
     if (perspective) {
         // Normalized axes also allow perspective with zero travel.
         SpringAxis(pane.tiltX, pane.tiltVx, sign * pane.acceptedX, omega, dt,
-                   1);
+                   1, 0.002);
         SpringAxis(pane.tiltY, pane.tiltVy, sign * pane.acceptedY, omega, dt,
-                   1);
+                   1, 0.002);
     }
     int x = std::clamp(pane.options.x + int(std::lround(pane.x)), 0,
                        2 * pane.options.x);

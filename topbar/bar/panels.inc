@@ -41,6 +41,33 @@ bool IsQuickSettingsWindow(HWND hwnd) {
     return !wcscmp(cls, L"ControlCenterWindow");
 }
 
+// ---- The drop into place (ROUND1 shared motion: open curve) ----
+// A panel opens kDropDip above its place and drops into it on the shared open curve (anim.inc:
+// kOpenMs, EaseOpen). Windows closes it at once (no client area animation in its host), which is
+// already the fastest exit.
+
+ULONGLONG g_dropStart = 0;     // When the running drop began; 0: none (the panel is in place).
+ULONGLONG g_dropSeenTick = 0;  // g_panelOpenTick when last placed: a change means an open (or a refocus).
+RECT g_panelBoxSeen[3] = {};   // The clip last seen for each part, to place the panel before it opens.
+
+// The part of the drop still to go (1 at the start, 0 in place). A drop starts on the first
+// placement after an open: a refocus during a drop keeps it running, and a refocus of a panel
+// already in place starts none (no jump up).
+float PanelDropLeft(ULONGLONG now, bool inPlace) {
+    if (g_panelOpenTick != g_dropSeenTick) {
+        g_dropSeenTick = g_panelOpenTick;
+        const bool running = g_dropStart && now - g_dropStart < (ULONGLONG)kOpenMs;
+        if (!running) g_dropStart = inPlace ? 0 : now;
+    }
+    if (!g_dropStart) return 0.0f;
+    const ULONGLONG elapsed = now - g_dropStart;
+    if (elapsed >= (ULONGLONG)kOpenMs) {
+        g_dropStart = 0;
+        return 0.0f;
+    }
+    return 1.0f - EaseOpen((float)elapsed / kOpenMs);
+}
+
 // The bar opened one part (the bell's notifications or the island's calendar) a moment ago, so the
 // panel host now taking focus is that part, to hang from the bar.
 bool BarPanelOpenWanted() {
@@ -63,7 +90,7 @@ void SaveNativePanelRect(HWND hwnd) {
     const int slack = (int)(64.0f * Scale());
     if (r.bottom < mi.rcWork.bottom - slack || r.bottom > mi.rcMonitor.bottom + slack) {
         const int w = r.right - r.left, h = r.bottom - r.top;
-        r.right = mi.rcMonitor.right;
+        r.right = mi.rcWork.right;  // Where panel-split parks it on close: one native place, not two.
         r.left = r.right - w;
         r.bottom = mi.rcWork.bottom;
         r.top = r.bottom - h;
@@ -130,21 +157,19 @@ void PlacePanel(HWND hwnd) {
         x = mi.rcMonitor.right - box.right;
     }
     if (anchored && !IsQuickSettingsWindow(hwnd) && g_panelMode < 3) {
-        g_regionTop[g_panelMode] = box.top;
+        g_panelBoxSeen[g_panelMode] = box;  // Its width too: the closed panel's clip is the native one.
     }
 
-    int y = bar.bottom + (int)(kPanelGap * s + 0.5f) - box.top;
-    const ULONGLONG elapsed = now - g_panelOpenTick;
-    if (elapsed < kPanelDropMs) {
-        const float t = 1.0f - (float)elapsed / kPanelDropMs;
-        y -= (int)(kPanelDrop * s * t * t * t);
-    }
     // The drop (10) is taller than the gap (8), so it used to lift Quick Settings' top above the
     // work area, under the bar. Quick Settings sizes its content and clip to the room it has, so
     // that is the likely cause of its cut-off tiles. Its top now never goes above the bar's bottom.
-    if (IsQuickSettingsWindow(hwnd) && y + box.top < mi.rcWork.top) {
-        y = mi.rcWork.top - box.top;
-    }
+    const bool quick = IsQuickSettingsWindow(hwnd);
+    auto clampTop = [&](int top) {
+        return quick && top + box.top < mi.rcWork.top ? (int)mi.rcWork.top - box.top : top;
+    };
+    const int yFinal = clampTop(bar.bottom + (int)(kPanelGap * s + 0.5f) - box.top);
+    const float dropLeft = PanelDropLeft(now, x == r.left && yFinal == r.top);
+    const int y = clampTop(yFinal - (int)lroundf(kPanelDrop * s * dropLeft));
     if (x != r.left || y != r.top) {
         SaveNativePanelRect(hwnd);
         SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
@@ -157,7 +182,7 @@ ULONGLONG g_panelDeadline = 0;  // The follow timer never runs past this (a Win+
 
 void FollowPanel() {
     g_panelDeadline = GetTickCount64() + 5000;
-    g_panelTicks = 26;
+    g_panelTicks = 26;  // About 410 ms: the drop (260) and the clip settling. Stops by itself.
     SetTimer(g_hwnd, kPanelTimer, 16, nullptr);
 }
 
@@ -180,7 +205,10 @@ void SendPanelMode(WPARAM mode) {
 bool g_reopenClosing = false;       // Waiting for the notification panel to lose focus.
 bool g_quickReopenClosing = false;  // Waiting for Quick Settings to lose focus.
 
+// panel-split parks the closed panel at its native place, except for this close: the bar reopens it
+// at once. The tick tells it so (one close per tick); any other close, however soon, parks.
 void StartPanelReopen() {
+    SetPropW(g_hwnd, L"TopBarPanelReopenTick", reinterpret_cast<HANDLE>((UINT_PTR)GetTickCount()));
     g_reopenStage = 0;
     g_reopenTries = 15;
     g_reopenClosing = true;
@@ -233,8 +261,8 @@ void StepPanelFollow() {
         // so reopen once, now that it can be set beforehand.
         g_panelCold = false;
         g_panelResend = 0;
+        StartPanelReopen();  // First: it tells panel-split this close is the bar's own.
         SendWinKey('N');  // The clip comes just after the focus, so hiding lasts until the reopen below.
-        StartPanelReopen();
         KillTimer(g_hwnd, kPanelTimer);
         return;
     }
@@ -265,8 +293,8 @@ void TogglePanel(WPARAM mode) {
     if (mode != kPanelNative) g_panelClaimTick = GetTickCount64();
     if (open) {
         // Windows sizes the panel's clip region as it opens, so changing parts means reopening.
+        StartPanelReopen();  // First: it tells panel-split this close is the bar's own.
         SendWinKey('N');
-        StartPanelReopen();
         return;
     }
     g_panelCold = !g_notificationPanel || !IsWindow(g_notificationPanel);
@@ -274,25 +302,39 @@ void TogglePanel(WPARAM mode) {
     if (g_panelCold) SetPropW(g_hwnd, L"TopBarPanelHideTick", reinterpret_cast<HANDLE>((UINT_PTR)GetTickCount()));
     else RemovePropW(g_hwnd, L"TopBarPanelHideTick");  // The reopen, or any warm open, is the one to show.
     g_panelResend = 6;
-    SendPanelMode(mode);
-    // This panel opens wherever it was left, so put it in place first. The clip only updates
-    // once it opens, so use its top from the last time this mode was shown.
-    if (mode != kPanelNative && g_notificationPanel && IsWindow(g_notificationPanel) && g_regionTop[mode]) {
-        RECT box, bar, r;
-        const int kind = GetWindowRgnBox(g_notificationPanel, &box);
-        if (kind != ERROR && kind != NULLREGION) {
-            GetWindowRect(g_hwnd, &bar);
-            GetWindowRect(g_notificationPanel, &r);
-            const float s = Scale();
-            MONITORINFO mi{sizeof(mi)};
-            GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
-            const int x = AnchoredPanelX(g_notificationPanel, box, mi, s);
-            const int y = bar.bottom + (int)(kPanelGap * s + 0.5f) - g_regionTop[mode] - (int)(kPanelDrop * s);
-            SaveNativePanelRect(g_notificationPanel);
-            SetWindowPos(g_notificationPanel, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            g_panelOpenTick = GetTickCount64();
-        }
+    // The bar's own close (if any) is over: no later close is one to keep for a reopen.
+    RemovePropW(g_hwnd, L"TopBarPanelReopenTick");
+    // A slow host start can outlast the click's anchor prop; panel-split places a first open by it.
+    if (GetTickCount64() - g_anchorTick < (ULONGLONG)kPanelAnchorMs) {
+        SetPropW(g_hwnd, L"TopBarAnchorTick", reinterpret_cast<HANDLE>((UINT_PTR)GetTickCount()));
     }
+    // The bell's panel ends where the bell's bubble ends. panel-split reads this to place a first open
+    // of the part itself (no clip seen yet for the bar to place it by beforehand).
+    if (mode == kPanelNotifications) {
+        constexpr float kBellToBubbleEdge = kItem / 2.0f + kItemPad + kBubblePad;
+        SetPropW(g_hwnd, L"TopBarPanelRight",
+                 reinterpret_cast<HANDLE>((INT_PTR)(g_anchorX + (int)(kBellToBubbleEdge * Scale() + 0.5f))));
+    } else {
+        RemovePropW(g_hwnd, L"TopBarPanelRight");
+    }
+    SendPanelMode(mode);
+    // This panel opens wherever it was left (panel-split parks it at the native place on close), so
+    // put it in place first, lifted for the drop, while it is still closed. Its clip only updates once
+    // it opens, and the closed one is the native layout's, so use this part's clip from its last open.
+    if (mode != kPanelNative && mode < 3 && g_notificationPanel && IsWindow(g_notificationPanel) &&
+        g_panelBoxSeen[mode].bottom > g_panelBoxSeen[mode].top) {
+        const RECT box = g_panelBoxSeen[mode];
+        RECT bar;
+        GetWindowRect(g_hwnd, &bar);
+        const float s = Scale();
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+        const int x = AnchoredPanelX(g_notificationPanel, box, mi, s);
+        const int y = bar.bottom + (int)(kPanelGap * s + 0.5f) - box.top - (int)lroundf(kPanelDrop * s);
+        SaveNativePanelRect(g_notificationPanel);
+        SetWindowPos(g_notificationPanel, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    g_panelOpenTick = GetTickCount64();  // A new open: its drop starts when it is first placed.
     SendWinKey('N');
     FollowPanel();
 }

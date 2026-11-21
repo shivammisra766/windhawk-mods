@@ -32,6 +32,16 @@ Spring g_isW, g_isH;    // Body size, pixels.
 Spring g_mix;           // Cross-fade between g_viewPrev and g_viewCur.
 ViewSel g_viewCur, g_viewPrev;
 Size2 g_curSize{}, g_prevSize{};  // Measure() of each, taken when state changes.
+float g_prevFade = 1.0f;  // Alpha g_viewPrev had when g_viewCur took over: it fades from there, never pops back to 1.
+Spring g_dotPos;          // The page dots' highlight, in page units: it slides between dots.
+double g_dotAt = 0;       // QPC of its last step; 0 when settled.
+int g_dotCount = 0;
+bool g_isHover = false;   // The pointer is over the island window.
+bool g_hoverGrown = false;  // The collapsed pill is enlarged for the pointer (last IslandRecompute).
+// Hover: the collapsed pill grows a little on the QUICK spring before the dwell expands it.
+constexpr float kHoverGrowW = 8.0f, kHoverGrowH = 2.0f;  // DIP
+// Expanded corners: the theme's panel radius.
+constexpr float kIslandRadiusOpen = 14.0f;
 double g_frameDt = 0;
 bool g_isInit = false;
 bool g_expanded = false;   // Hover (after the dwell) or pinned.
@@ -53,7 +63,7 @@ int g_isCropX = 0;
 struct ModuleTimer { IModule* m; std::function<void()> fn; };
 std::vector<ModuleTimer> g_moduleTimers;
 
-float Clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+// Clamp01: module.inc.
 
 std::vector<IModule*> g_lastDashes;  // The page list as of the last IslandRecompute.
 
@@ -93,7 +103,9 @@ void AimIfChanged(Spring& sp, float target, float k, float c) {
 }
 
 bool IslandSettled() {
-    return g_isW.Settled() && g_isH.Settled() && g_mix.Settled() && g_cover.Settled();
+    // The dots step in IslandPaint, which does not run while hidden: they never hold the frame clock then.
+    const bool dots = g_dotPos.Settled() || g_fullscreen || g_hidden || !g_isInit;
+    return g_isW.Settled() && g_isH.Settled() && g_mix.Settled() && g_cover.Settled() && dots;
 }
 
 // Derives everything from the inputs: alerts, hover, tab, panel. Called when an input changes, never per frame.
@@ -122,36 +134,70 @@ void IslandRecompute() {
 
     const float s = Scale();
     const Size2 size = want.m->Measure(want.v);
-    const float tw = std::min(std::max(size.w, 40.0f), kIslandMaxW) * s;
-    const float th = std::min(std::max(size.h, 20.0f), kIslandMaxH) * s;
+    // Hover: only the plain collapsed pill grows (alert cards size themselves for hover).
+    const bool hoverGrow = g_isHover && state == IState::Collapsed && !g_covered && !g_fullscreen;
+    const float tw = roundf((std::min(std::max(size.w, 40.0f), kIslandMaxW) + (hoverGrow ? kHoverGrowW : 0.0f)) * s);
+    const float th = roundf((std::min(std::max(size.h, 20.0f), kIslandMaxH) + (hoverGrow ? kHoverGrowH : 0.0f)) * s);
 
+    const bool firstInit = !g_isInit;
     if (!g_isInit) {
         g_isInit = true;
-        g_isW.eps = g_isH.eps = 0.25f;  // Pixels.
-        g_isW.epsV = g_isH.epsV = 5.0f;
+        g_isW.Pixels();  // Settle at kSettlePx / kSettlePxV (anim.inc).
+        g_isH.Pixels();
+        g_mix.eps = g_cover.eps = kIslEpsUnit;
+        g_dotPos.eps = 0.01f;  // A tenth of a pixel at 9 DIP per dot.
         g_isW.Snap(tw);
         g_isH.Snap(th);
         g_mix.Snap(1.0f);
+        g_prevFade = 1.0f;
         g_viewCur = want;
         g_curSize = size;
         g_viewPrev = ViewSel{};
     } else {
-        AimIfChanged(g_isW, tw, tw > g_isW.x ? kSpringExpandK : kSpringCollapseK, tw > g_isW.x ? kSpringExpandC : kSpringCollapseC);
-        AimIfChanged(g_isH, th, th > g_isH.x ? kSpringExpandK : kSpringCollapseK, th > g_isH.x ? kSpringExpandC : kSpringCollapseC);
+        // One spring for both ways: an interrupted open or close retargets from where it is, with its speed.
+        // Only a hover-only change takes the QUICK one.
+        const bool quick = hoverGrow != g_hoverGrown && state == g_isState && want == g_viewCur;
+        AimIfChanged(g_isW, tw, quick ? kIslQuickK : kIslMoveK, quick ? kIslQuickC : kIslMoveC);
+        AimIfChanged(g_isH, th, quick ? kIslQuickK : kIslMoveK, quick ? kIslQuickC : kIslMoveC);
         if (want != g_viewCur) {
+            // Cross-fade that retargets: each view leaves from the alpha it has now.
+            const float m = Clamp01(g_mix.x);
+            const float curA = m, prevA = (1.0f - m) * g_prevFade;
             if (g_viewCur.m) g_viewCur.m->OnVisibility(g_viewCur.v, false);
-            g_viewPrev = g_viewCur;
-            g_prevSize = g_curSize;
-            g_viewCur = want;
-            g_mix.x = 0;
-            g_mix.v = 0;
-            g_mix.Aim(1.0f, 250.0f, 31.0f);
+            if (want == g_viewPrev && prevA > 0.01f) {  // Reversed mid-way: swap back, no restart.
+                std::swap(g_viewCur, g_viewPrev);
+                g_prevSize = g_curSize;
+                g_mix.x = prevA;
+                g_mix.v = -g_mix.v * g_prevFade;
+                g_prevFade = prevA < 0.99f ? std::min(1.0f, curA / (1.0f - prevA)) : 1.0f;
+            } else {
+                if (!(g_viewPrev.m && prevA > curA)) {  // The more visible of the two is the one that fades out.
+                    g_viewPrev = g_viewCur;
+                    g_prevSize = g_curSize;
+                    g_prevFade = curA;
+                } else {
+                    g_prevFade = prevA;
+                }
+                g_viewCur = want;
+                g_mix.x = 0;
+                g_mix.v = 0;
+            }
+            g_mix.Aim(1.0f, kIslMoveK, kIslMoveC);
             if (want.m) want.m->OnVisibility(want.v, true);
         }
     }
+    const IState oldState = g_isState;
+    g_hoverGrown = hoverGrow;
     g_curSize = size;
     g_isState = state;
-    AimIfChanged(g_cover, (g_covered && state != IState::Expanded) ? 1.0f : 0.0f, 900.0f, 60.0f);  // About 80 ms.
+    AimIfChanged(g_cover, (g_covered && state != IState::Expanded) ? 1.0f : 0.0f, kIslQuickK, kIslQuickC);
+
+    // The page dots follow the tab; a new page count (or a fresh start) puts them in place.
+    const int dotCount = state == IState::Expanded ? (int)dashes.size() : g_dotCount;
+    if (firstInit || dotCount != g_dotCount || (state == IState::Expanded && oldState != IState::Expanded)) g_dotPos.Snap((float)g_tab);
+    else if (state == IState::Expanded) AimIfChanged(g_dotPos, (float)g_tab, kIslQuickK, kIslQuickC);
+    g_dotCount = dotCount;
+    if (!g_dotPos.Settled() && !g_clock.Active()) g_dotAt = 0;
 
     // Where the body will stand once settled, for the pointer tests.
     const float cx = (g_isMon.left + g_isMon.right) / 2.0f;
@@ -219,6 +265,9 @@ void IslandReset() {
         KillTimer(g_hwnd, kZoneTimer);
     }
     g_isInit = false;
+    g_isHover = g_hoverGrown = false;
+    g_dotPos.Snap(0.0f);
+    g_dotAt = 0;
     if (g_isHwnd) ShowWindow(g_isHwnd, SW_HIDE);
 }
 
@@ -291,6 +340,10 @@ Com<ID2D1PathGeometry> NotchGeometry(float L, float R, float B, float r, float r
 void IslandPaint() {
     if (!g_isDirty || !g_isHwnd) return;
     g_isDirty = false;
+    // The dots step first, before any early return: a failed or skipped paint must not keep them (and the
+    // frame clock) from settling. Real elapsed time, so how often this runs does not matter.
+    if (!g_dotPos.Settled()) g_dotPos.Step(IslStepDt(g_dotAt, QpcSeconds()));
+    else g_dotAt = 0;
     if (g_fullscreen || g_hidden || !g_isInit || !EnsureGfx()) return;
     PrepareText();
     g_isDirty = false;
@@ -315,7 +368,7 @@ void IslandPaint() {
     const float cx = stageW / 2.0f;
     const float L = cx - floorf(w / 2.0f), R = L + w, B = h;
     const float grow = Clamp01((h - kNotchH * s) / (40.0f * s));
-    const float r = std::min((kNotchRadius + (kNotchRadiusOpen - kNotchRadius) * grow) * s, std::min(w, h) / 2.0f);
+    const float r = std::min((kNotchRadius + (kIslandRadiusOpen - kNotchRadius) * grow) * s, std::min(w, h) / 2.0f);
     const int cl = std::max(0, (int)floorf(L - rs) - 1);
     const int cr = std::min(stageW, (int)ceilf(R + rs) + 1);
     const int cb = std::min(stageH, (int)ceilf(B) + 2);
@@ -326,7 +379,7 @@ void IslandPaint() {
     if (Com<ID2D1PathGeometry> body = NotchGeometry(L, R, B, r, rs, false)) rt->FillGeometry(body.Get(), brush);
     if (grow > 0.02f) {  // Faint edge once open, so a dark overlay stays apart from dark apps. Never along the top.
         if (Com<ID2D1PathGeometry> edge = NotchGeometry(L + 0.5f, R - 0.5f, B - 0.5f, r, rs, true)) {
-            D2D1_COLOR_F c = Rgb(255, 255, 255, 0x30);
+            D2D1_COLOR_F c = kHairline;  // The theme's hairline, white at ~10%.
             c.a *= grow;
             brush->SetColor(c);
             rt->DrawGeometry(edge.Get(), brush, 1.0f);
@@ -341,23 +394,33 @@ void IslandPaint() {
         const float vw = sz.w * s, vh = sz.h * s;
         const bool pages = v.v == View::Dashboard && g_viewCur.v == View::Dashboard && g_viewPrev.v == View::Dashboard;
         const float dx = pages ? slide * s : 0.0f;  // Page change: travel 34 px, in the direction of the scroll.
-        DrawCtx c{rt, brush, D2D1::RectF(cx - vw / 2.0f + dx, 0, cx + vw / 2.0f + dx, vh), alpha, s, now, g_frameDt, v.v};
+        // A pill sits centred in the little extra height of the hover grow; everything else hangs from the top.
+        const float dy = v.v == View::Pill ? std::min(std::max((h - vh) / 2.0f, 0.0f), kHoverGrowH * s / 2.0f) : 0.0f;
+        const float left = floorf(cx - vw / 2.0f + dx + 0.5f), top = floorf(dy + 0.5f);  // Whole pixels: crisp cards and text.
+        DrawCtx c{rt, brush, D2D1::RectF(left, top, left + vw, top + vh), alpha, s, now, g_frameDt, v.v};
         v.m->Draw(c);
-        if (v == g_viewCur) g_isView = D2D1::RectF(cx - vw / 2.0f, 0, cx + vw / 2.0f, vh);
+        if (v == g_viewCur) {
+            const float l0 = floorf(cx - vw / 2.0f + 0.5f);
+            g_isView = D2D1::RectF(l0, top, l0 + vw, top + vh);
+        }
     };
     const float mix = Clamp01(g_mix.x);
-    if (mix < 1.0f) drawView(g_viewPrev, g_prevSize, 1.0f - mix, -g_tabDir * 34.0f * mix);
+    const float prevAlpha = (1.0f - mix) * g_prevFade;
+    if (mix < 1.0f) drawView(g_viewPrev, g_prevSize, prevAlpha, -g_tabDir * 34.0f * mix);
     drawView(g_viewCur, g_curSize, mix, g_tabDir * 34.0f * (1.0f - mix));
-    if (g_viewCur.v == View::Dashboard) {
-        const int n = (int)Dashboards().size();
-        if (n > 1) {  // A column at the right edge, so rows and cards keep the bottom.
-            const float step = 9.0f * s, x = R - 10.0f * s, cyDots = B / 2.0f;
-            for (int i = 0; i < n; i++) {
-                D2D1_COLOR_F c = kFg;
-                c.a *= mix * (i == g_tab ? 0.9f : 0.22f);
-                brush->SetColor(c);
-                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, cyDots + (i - (n - 1) / 2.0f) * step), 2.5f * s, 2.5f * s), brush);
-            }
+    // Page dots: they stay put while pages change and fade only with the dashboard as a whole.
+    const float dotsA = std::min(1.0f, (g_viewCur.v == View::Dashboard ? mix : 0.0f) +
+                                           (g_viewPrev.m && g_viewPrev.v == View::Dashboard && mix < 1.0f ? prevAlpha : 0.0f));
+    if (dotsA > 0.01f && g_dotCount > 1) {  // A column at the right edge, so rows and cards keep the bottom.
+        const int n = g_dotCount;
+        const float step = 9.0f * s, x = R - 10.0f * s, cyDots = B / 2.0f;
+        const float at = g_dotPos.x;
+        for (int i = 0; i < n; i++) {
+            const float near1 = std::max(0.0f, 1.0f - fabsf(i - at));  // 1 on the highlight, sliding to the next dot.
+            D2D1_COLOR_F c = kFg;
+            c.a *= dotsA * (0.22f + 0.68f * near1);
+            brush->SetColor(c);
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, cyDots + (i - (n - 1) / 2.0f) * step), 2.5f * s, 2.5f * s), brush);
         }
     }
     rt->PopAxisAlignedClip();
@@ -396,6 +459,10 @@ LRESULT CALLBACK IslandProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&t);
             }
+            if (!g_isHover) {  // Entering: the pill answers at once, before the dwell decides.
+                g_isHover = true;
+                if (g_isState == IState::Collapsed) IslandRecompute();
+            }
             // Event-driven while collapsed: the pixels of the notch start the dwell, nothing polls.
             // Not over a slider card: expanding would replace it with a dashboard under the pointer.
             if (!g_expanded && !g_covered && !g_dwelling && !g_fullscreen && !(g_isState == IState::Alert && AlertsHoldsHover())) {
@@ -411,6 +478,10 @@ LRESULT CALLBACK IslandProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(g_hwnd, kDwellTimer);
             }
             IslandPointer(PointerEvent::Leave, 0, false);
+            if (g_isHover) {
+                g_isHover = false;
+                if (g_hoverGrown) IslandRecompute();
+            }
             return 0;
         case WM_MOUSEWHEEL:
             if (g_expanded) {

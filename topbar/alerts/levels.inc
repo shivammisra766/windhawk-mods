@@ -117,7 +117,7 @@ bool AlDndOff() {
         ok = SUCCEEDED(qh->get_UserSelectedProfile(&now)) && now && !wcscmp(now, kAlProfileOff);
         if (now) CoTaskMemFree(now);
     }
-    Wh_Log(L"alerts: DND off via QuietHoursSettings: hr 0x%08lX, %s", (unsigned long)hr, ok ? L"verified" : L"not verified");
+    if (!ok) Wh_Log(L"alerts: DND off via QuietHoursSettings not verified, hr 0x%08lX", (unsigned long)hr);  // Errors only.
     qh->Release();
     return ok;
 }

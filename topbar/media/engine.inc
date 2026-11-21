@@ -4,6 +4,31 @@
 extern Services g_services;  // Defined in island.inc.
 extern LayeredSurface g_isSurface;
 
+// ---- Shared motion for the island's content (media, shelf, alerts, transfers) ----
+// Thin helpers over core/anim.inc (bar-core's spec constants: kMoveK/C, kQuickK/C, kSettleUnit, kMaxFrameDt,
+// EaseFade, kFadeInMs). This is the first file of the bar-alerts-media unit in the manifest, so the later ones
+// use these too.
+constexpr float kAmMoveK = kMoveK, kAmMoveC = kMoveC;
+constexpr float kAmQuickK = kQuickK, kAmQuickC = kQuickC;
+constexpr double kAmFadeIn = kFadeInMs / 1000.0;
+
+// The fade-only curve, 0..1 over kFadeInMs from start.
+float AmFade(double now, double start) { return EaseFade((float)((now - start) / kAmFadeIn)); }
+// A 0..1 spring on the given constants; retargets from where it is (value and velocity), never restarts.
+void AmAim(Spring& sp, float to, float k, float c) {
+    sp.Unit();
+    sp.Aim(to, k, c);
+}
+// Steps a spring by real elapsed time, clamped; returns the time to keep for the next step.
+double AmStep(Spring& sp, double now, double last) {
+    if (!sp.Settled()) {
+        double dt = now - last;
+        if (dt > kMaxFrameDt) dt = kMaxFrameDt;
+        if (dt > 0) sp.Step(dt);
+    }
+    return now;
+}
+
 namespace wm = winrt::Windows::Media::Control;
 namespace ws = winrt::Windows::Storage::Streams;
 

@@ -1,7 +1,7 @@
 # Builds local@hot-corners (tool mod: both 32 and 64-bit, since windhawk.exe is 32-bit).
 # Source: hotcorners\hot-corners.part.cpp + the standard tool-mod launcher, assembled into local@hot-corners.wh.cpp.
 $s = $PSScriptRoot
-$id = 'local@hot-corners'; $ver = '1.0'; $serial = '900001'
+$id = 'local@hot-corners'; $ver = '1.1'; $serial = '900002'
 $comp = 'C:\Program Files\Windhawk\Compiler'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $t = [IO.File]::ReadAllText("$s\$id.wh.cpp", $utf8)

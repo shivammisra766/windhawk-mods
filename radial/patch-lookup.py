@@ -2,7 +2,7 @@
 # patch-parity.py. The code lives in radial\lookup.inc; this wires it in.
 # Data: D:\lookup\wordnet.tsv (build-wordnet.py). Model: ollama at D:\ai\bin\ollama.
 import os
-os.chdir(r'D:\backups\windhawk-2026-11-06\src')
+os.chdir(os.environ.get('RS_ROOT') or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 p = 'radial-window-switcher.wh.cpp'
 s = open(p, encoding='utf-8').read()
 inc = open(r'radial\lookup.inc', encoding='utf-8').read()

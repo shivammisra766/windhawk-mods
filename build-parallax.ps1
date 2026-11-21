@@ -2,7 +2,7 @@ param([ValidateSet('both','32','64')][string]$Arch = 'both', [switch]$CheckOnly)
 # Builds local@parallax-wallpaper-idle, the idle-efficient fork of parallax-wallpaper 0.9.2.
 # The source @id is the bare id (parallax-wallpaper-idle); files and the registry key keep local@.
 $s = $PSScriptRoot
-$id = 'local@parallax-wallpaper-idle'; $ver = '0.9.2.1'; $serial = '800001'
+$id = 'local@parallax-wallpaper-idle'; $ver = '0.9.2.2'; $serial = '800002'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $t = [IO.File]::ReadAllText("$s\$id.wh.cpp", $utf8)
 if ($t -notmatch '(?m)^// @id\s+parallax-wallpaper-idle\s*$') { throw 'source @id must be parallax-wallpaper-idle' }

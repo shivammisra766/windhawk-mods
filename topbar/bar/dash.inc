@@ -11,6 +11,16 @@ const D2D1_COLOR_F kRed = Rgb(255, 89, 82);
 const D2D1_COLOR_F kInk = Rgb(16, 16, 16);
 
 constexpr float kPageW = 380.0f, kPageH = 184.0f;
+// One content frame for every page: 24 DIP at the left, 20 top and bottom, and 28 at the right, where the
+// page dots hang (island.inc, 10 DIP from the edge). Cards are the theme's 10 DIP radius, buttons full pills.
+constexpr float kPadL = 24.0f, kPadT = 20.0f;
+constexpr float kContentR = kPageW - 28.0f, kContentB = kPageH - 20.0f;
+constexpr float kCardRadius = 10.0f;
+
+D2D1_COLOR_F MixColor(D2D1_COLOR_F a, D2D1_COLOR_F b, float t) {
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    return D2D1::ColorF(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t);
+}
 enum TextFlag { TF_Center = 1, TF_Right = 2, TF_Ellipsis = 4, TF_Wrap = 8 };
 
 std::string Utf8(const std::wstring& w) {
@@ -186,6 +196,7 @@ public:
     void OnVisibility(View v, bool shown) override {
         if (v != View::Dashboard || shown == shown_) return;
         shown_ = shown;
+        ResetHover();
         hover_ = down_ = 0;
         if (shown) Shown(); else Hidden();
     }
@@ -197,6 +208,7 @@ public:
         }
         if (e.kind == PointerEvent::Down) down_ = id;
         bool changed = id != hover_;
+        if (changed && hoverFades_) HoverChanged(hover_, id);
         hover_ = id;
         if (e.kind == PointerEvent::Up) {
             const int was = down_;
@@ -207,15 +219,54 @@ public:
         if (changed && sv_) sv_->Invalidate();
         return id != 0;
     }
+    bool Animating(View v) const override { return v == View::Dashboard && hoverFades_ && !hoverIn_.Settled(); }
 protected:
     virtual void Shown() {}
     virtual void Hidden() {}
     virtual void Click(int) {}
     void Hit(float l, float t, float r, float b, int id) { hits_.push_back({l, t, r, b, id}); }
+    // How lit a hover target is, 0..1: the new one rises while the old one fades, both on the QUICK spring.
+    // Pages that set hoverFades_ call it from Draw, which is where the spring steps.
+    float HoverAmt(int id, double now) {
+        if (!hoverIn_.Settled()) hoverIn_.Step(IslStepDt(hoverAt_, now));
+        else hoverAt_ = 0;
+        return HoverAmtNow(id);
+    }
+    void ResetHover() {  // Shown or hidden: nothing stays lit from before.
+        hoverIn_.Snap(1.0f);
+        prevHover_ = 0;
+        prevAmt_ = 0;
+        hoverAt_ = 0;
+    }
     Services* sv_ = nullptr;
     bool shown_ = false;
+    bool hoverFades_ = false;
     int hover_ = 0, down_ = 0;
     std::vector<HitRect> hits_;
+private:
+    float HoverAmtNow(int id) const {
+        if (!id) return 0.0f;
+        const float in = std::min(std::max(hoverIn_.x, 0.0f), 1.0f);
+        float a = 0;
+        if (id == hover_) a += in;
+        if (id == prevHover_) a += prevAmt_ * (1.0f - in);
+        return std::min(a, 1.0f);
+    }
+    void HoverChanged(int from, int to) {
+        const float fromAmt = HoverAmtNow(from), toAmt = HoverAmtNow(to);
+        prevHover_ = from;
+        prevAmt_ = fromAmt;
+        hoverIn_.eps = kIslEpsUnit;
+        hoverIn_.x = to ? toAmt : 0.0f;  // Retarget from what shows now.
+        hoverIn_.v = 0;
+        hoverIn_.Aim(1.0f, kIslQuickK, kIslQuickC);
+        hoverAt_ = 0;
+        if (sv_) sv_->WakeAnimation();
+    }
+    Spring hoverIn_;
+    double hoverAt_ = 0;
+    int prevHover_ = 0;
+    float prevAmt_ = 0;
 };
 
 // ---- Idle ----
@@ -230,8 +281,9 @@ public:
         wchar_t tm[40] = {}, dt[64] = {};
         GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, tm, 40);
         GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, L"dddd, MMMM d", dt, 64, nullptr);
-        p.Text(tm, 0, 44, 360, 112, 56, kFg, TF_Center, 700);
-        p.Text(dt, 0, 114, 360, 138, 16, kMuted, TF_Center, 600);
+        const float mid = (kPadL + kContentR) / 2.0f;
+        p.Text(tm, kPadL, 36, kContentR, 104, 56, kFg, TF_Center, 700);
+        p.Text(dt, kPadL, 106, kContentR, 130, 16, kMuted, TF_Center, 600);
         if (g_battery >= 0) {
             wchar_t line[64];
             if (!g_charging && life_ != 0xFFFFFFFFu && life_ > 0) {
@@ -240,12 +292,12 @@ public:
                 swprintf_s(line, L"%d%%", g_battery);
             }
             const float tw = TextWidth(line, 11);
-            const float x0 = 180.0f - (tw + 22.0f) / 2.0f;
+            const float x0 = floorf(mid - (tw + 22.0f) / 2.0f + 0.5f);
             const bool low = !g_charging && g_battery <= 20;
             IconId icon = g_charging ? I_bolt : g_battery >= 90 ? I_batfull : g_battery >= 60 ? I_bathigh : g_battery >= 35 ? I_batmed : g_battery >= 15 ? I_batlow : I_batwarn;
             p.Col(low ? kRed : kFg);
-            g_icons.Draw(c.rt, c.brush, icon, p.X(x0 + 7), p.Y(160), 14.0f * c.scale);
-            p.Text(line, x0 + 22, 150, x0 + 22 + tw + 4, 170, 11, low ? kRed : kMuted);
+            g_icons.Draw(c.rt, c.brush, icon, p.X(x0 + 7), p.Y(152), 14.0f * c.scale);
+            p.Text(line, x0 + 22, 142, x0 + 22 + tw + 4, 162, 11, low ? kRed : kMuted);
         }
     }
 protected:
@@ -289,17 +341,19 @@ public:
         const int dim = DaysInMonth(now.wYear, now.wMonth);
         const int rows = (startIdx + dim + 6) / 7;
 
-        p.Fill(22, 16, 115, 164, 12, kTile);
-        p.Text(month, 28, 22, 112, 38, 12, kAccent, TF_Ellipsis, 700);
+        // Day tile and month grid share the content frame's top and bottom.
+        const float tl = kPadL, tr = kPadL + 92;
+        p.Fill(tl, kPadT, tr, kContentB, kCardRadius, kTile);
+        p.Text(month, tl + 10, kPadT + 6, tr - 8, kPadT + 22, 12, kAccent, TF_Ellipsis, 700);
         wchar_t year[8];
         swprintf_s(year, L"%d", now.wYear);
-        p.Text(year, 28, 37, 112, 52, 11, kMuted);
+        p.Text(year, tl + 10, kPadT + 21, tr - 8, kPadT + 36, 11, kMuted);
         wchar_t day[8];
         swprintf_s(day, L"%d", now.wDay);
-        p.Text(day, 22, 50, 115, 138, 63, kFg, TF_Center, 700);
-        p.Text(wday, 26, 140, 112, 158, 12, kMuted, TF_Center | TF_Ellipsis, 700);
+        p.Text(day, tl, kPadT + 34, tr, kContentB - 24, 63, kFg, TF_Center, 700);
+        p.Text(wday, tl + 6, kContentB - 24, tr - 6, kContentB - 6, 12, kMuted, TF_Center | TF_Ellipsis, 700);
 
-        const float gx = 134, gy = 16, col = 28, headH = 18;
+        const float gx = 134, gy = kPadT, col = 31, headH = 18;  // 7 columns: 134..351.
         for (int i = 0; i < 7; i++) {
             const int mon = ((int)first + i) % 7;
             wchar_t nm[8] = {};
@@ -308,7 +362,7 @@ public:
             p.Text(ch, gx + i * col, gy, gx + (i + 1) * col, gy + headH, 11, kMuted, TF_Center, 600);
         }
         p.Line(gx, gy + headH + 3, gx + 7 * col, gy + headH + 3, 1, kHairline);
-        const float top = gy + headH + 7, rowH = (kPageH - 14 - top) / rows;
+        const float top = gy + headH + 7, rowH = (kContentB - top) / rows;
         const float rad = std::min(col, rowH) / 2.0f - 1.5f;
         for (int d = 1; d <= dim; d++) {
             const int idx = startIdx + d - 1, r = idx / 7, cc = idx % 7;
@@ -426,19 +480,22 @@ public:
         cards[5] = {L"DISK C:", diskTotal_ > 0.1 ? dk : L"--", diskTotal_ > 0.1 ? (float)(diskUsed_ / diskTotal_) : -1.0f, 5};
         // Reading order: CPU, NET UP / RAM, NET DOWN / GPU, DISK.
         static const int order[6] = {0, 3, 1, 4, 2, 5};
-        const float cw = (kPageW - 48 - 9 - 12) / 2.0f;
+        // Two columns of three cards fill the content frame; label and value sit on the same lines in every
+        // card of a row (cards without a meter keep the meter's space empty).
+        const float gapX = 8, gapY = 9, ch = 42;
+        const float cw = (kContentR - kPadL - gapX) / 2.0f;
         for (int i = 0; i < 6; i++) {
             const Card& k = cards[order[i]];
-            const float l = 24 + (i % 2) * (cw + 9), t = 22 + (i / 2) * 44, r = l + cw, bt = t + 38;
-            p.Fill(l, t, r, bt, 9, kTile);
+            const float l = kPadL + (i % 2) * (cw + gapX), t = kPadT + (i / 2) * (ch + gapY), r = l + cw, bt = t + ch;
+            p.Fill(l, t, r, bt, kCardRadius, kTile);
             D2D1_COLOR_F tint = k.frac >= 0.90f ? kRed : k.frac >= 0.75f ? kAmber : kAccent;
-            Glyph(p, k.glyph, l + 16, t + 19, tint);
-            p.Text(k.label, l + 30, t + 2, r - 9, t + 15, 11, kMuted);
-            p.Text(k.value, l + 30, t + 15, r - 9, k.frac >= 0 ? t + 31 : bt - 4, 13.5f, kFg, TF_Ellipsis, 600);
+            Glyph(p, k.glyph, l + 16, t + ch / 2, tint);
+            p.Text(k.label, l + 30, t + 4, r - 10, t + 18, 11, kMuted);
+            p.Text(k.value, l + 30, t + 16, r - 10, t + 32, 13.5f, kFg, TF_Ellipsis, 600);
             if (k.frac >= 0) {
-                p.Fill(l + 30, bt - 6, r - 9, bt - 3.5f, 1.25f, kHairline);
-                const float w = (r - 9 - l - 30) * std::min(k.frac, 1.0f);
-                if (w > 0.5f) p.Fill(l + 30, bt - 6, l + 30 + w, bt - 3.5f, 1.25f, tint);
+                p.Fill(l + 30, bt - 8, r - 10, bt - 5.5f, 1.25f, kHairline);
+                const float w = (r - 10 - l - 30) * std::min(k.frac, 1.0f);
+                if (w > 0.5f) p.Fill(l + 30, bt - 8, l + 30 + w, bt - 5.5f, 1.25f, tint);
             }
         }
     }
@@ -650,19 +707,19 @@ public:
         const float dim = have && age > 3600 ? 0.55f : 1.0f;
         std::wstring place = !city_.empty() ? city_ : (have ? data_.area : L"");
         if (!have) place = fetching_ ? L"Locating..." : (fails_ ? L"Offline" : L"");
-        p.Text(place, 26, 24, 188, 44, 11, kMuted, TF_Ellipsis);
+        p.Text(place, kPadL, kPadT, 182, kPadT + 16, 11, kMuted, TF_Ellipsis);
         wchar_t t[16];
         if (have) swprintf_s(t, L"%d\u00B0", data_.temp); else wcscpy_s(t, L"--");
-        if (have) WeatherIcon(p, WeatherKind(data_.code), 48, 78, 44, dim);
-        p.Text(t, 80, 46, 190, 110, 42, kFg, 0, 700);
+        if (have) WeatherIcon(p, WeatherKind(data_.code), 46, 74, 44, dim);
+        p.Text(t, 78, 42, 182, 106, 42, kFg, 0, 700);  // Centred on the icon's line.
         if (have) {
             std::wstring d = data_.desc;
             if (age > 3600) { wchar_t a[32]; swprintf_s(a, L" (%llu h old)", age / 3600); d += a; }
             const size_t n = d.size();
             const float sz = n > 58 ? 9.8f : n > 44 ? 10.5f : n > 32 ? 11.5f : n > 22 ? 12.5f : 13.5f;
-            p.Text(d, 26, 118, 188, 162, sz, kFg, TF_Wrap, 600);
+            p.Text(d, kPadL, 114, 182, kContentB, sz, kFg, TF_Wrap, 600);
         }
-        p.Line(200, 34, 200, 150, 1, kHairline);
+        p.Line(195, kPadT + 8, 195, kContentB - 8, 1, kHairline);
         wchar_t wind[40] = L"--", feels[16] = L"--", hum[16] = L"--";
         if (have) {
             swprintf_s(wind, L"%d %ls %ls", data_.wind, data_.fahrenheit ? L"mph" : L"km/h", WindArrow(data_.dir));
@@ -671,14 +728,16 @@ public:
         }
         const wchar_t* labels[3] = {L"Wind", L"Feels like", L"Humidity"};
         const wchar_t* values[3] = {wind, feels, hum};
+        // Three tiles on the hardware page's rhythm (42 high, 9 apart), filling the frame's height.
+        const float tl = 208, tr = kContentR, gx = tl + 15;  // gx: the glyphs' centre line.
         for (int i = 0; i < 3; i++) {
-            const float top = 25 + i * 47;
-            p.Fill(214, top, 358, top + 40, 10, kTile, dim);
-            if (i == 0) { p.Line(222, top + 15, 235, top + 15, 1.4f, kAccent, dim); p.Line(222, top + 20, 232, top + 20, 1.4f, kAccent, dim); p.Line(222, top + 25, 236, top + 25, 1.4f, kAccent, dim); }
-            else if (i == 1) { p.Line(229, top + 12, 229, top + 24, 1.6f, kAccent, dim); p.Dot(229, top + 27, 3, kAccent, dim); }
-            else { p.Dot(229, top + 24, 4, kAccent, dim); p.Line(229, top + 12, 225.5f, top + 21, 1.4f, kAccent, dim); p.Line(229, top + 12, 232.5f, top + 21, 1.4f, kAccent, dim); }
-            p.Text(labels[i], 244, top + 3, 354, top + 19, 11, kMuted, TF_Ellipsis);
-            p.Text(values[i], 244, top + 18, 354, top + 37, 13.5f, kFg, TF_Ellipsis, 600);
+            const float top = kPadT + i * 51, y = top + 1;  // y: glyph rows, drawn for a 40-high tile, centred in 42.
+            p.Fill(tl, top, tr, top + 42, kCardRadius, kTile, dim);
+            if (i == 0) { p.Line(gx - 7, y + 15, gx + 6, y + 15, 1.4f, kAccent, dim); p.Line(gx - 7, y + 20, gx + 3, y + 20, 1.4f, kAccent, dim); p.Line(gx - 7, y + 25, gx + 7, y + 25, 1.4f, kAccent, dim); }
+            else if (i == 1) { p.Line(gx, y + 12, gx, y + 24, 1.6f, kAccent, dim); p.Dot(gx, y + 27, 3, kAccent, dim); }
+            else { p.Dot(gx, y + 24, 4, kAccent, dim); p.Line(gx, y + 12, gx - 3.5f, y + 21, 1.4f, kAccent, dim); p.Line(gx, y + 12, gx + 3.5f, y + 21, 1.4f, kAccent, dim); }
+            p.Text(labels[i], tl + 30, top + 5, tr - 6, top + 20, 11, kMuted, TF_Ellipsis);
+            p.Text(values[i], tl + 30, top + 19, tr - 6, top + 37, 13.5f, kFg, TF_Ellipsis, 600);
         }
     }
 protected:
@@ -821,12 +880,14 @@ public:
     const wchar_t* Id() const override { return L"page-timer"; }
     int DashboardOrder() const override { return 50; }
     int PillPriority() const override { return active_ || finished_ ? 50 : 0; }
+    TimerModule() { hoverFades_ = true; }
     Size2 Measure(View v) override { return v == View::Pill ? Size2{180.0f, kNotchH} : Size2{kPageW, kPageH}; }
     void OnVisibility(View v, bool shown) override {
         if (v == View::Alert) return;
         vis_[v == View::Pill ? 0 : 1] = shown;
         shown_ = vis_[1];
         hover_ = down_ = 0;
+        ResetHover();
         Arm();
     }
     void Draw(const DrawCtx& c) override {
@@ -846,24 +907,28 @@ public:
         }
         Pg p(c);
         hits_.clear();
-        p.Ring(86, 92, 44, 5, kTileHover);
-        DrawArcFrac(p, 86, 92, 44, frac, 5, col);
-        p.Text(active_ || finished_ ? tm : L"Ready", 46, 72, 126, 112, 18, kFg, TF_Center, 600);
-        if (!running_ && active_) p.Text(L"Paused", 46, 108, 126, 124, 10, kMuted, TF_Center);
+        // The ring centred in the left column (24..156) and on the page's middle line.
+        const float rx = 90, ry = kPageH / 2;
+        p.Ring(rx, ry, 44, 5, kTileHover);
+        DrawArcFrac(p, rx, ry, 44, frac, 5, col);
+        p.Text(active_ || finished_ ? tm : L"Ready", rx - 40, ry - 20, rx + 40, ry + 20, 18, kFg, TF_Center, 600);
+        if (!running_ && active_) p.Text(L"Paused", rx - 40, ry + 16, rx + 40, ry + 32, 10, kMuted, TF_Center);
         const wchar_t* label = finished_ ? (isBreak_ ? L"Break Complete" : L"Focus Complete") : active_ ? (isBreak_ ? L"Break Timer" : L"Focus Timer") : L"Focus Timer";
-        p.Text(label, 160, 26, 350, 48, 13.5f, finished_ ? kRed : kFg, TF_Ellipsis, 600);
+        const float bl = 172, br = kContentR, bh = 28;
+        p.Text(label, bl, kPadT + 2, br, kPadT + 24, 13.5f, finished_ ? kRed : kFg, TF_Ellipsis, 600);
         auto button = [&](int id, const wchar_t* text, float t) {
-            p.Fill(160, t, 340, t + 28, 8, hover_ == id ? kTileHover : kTile);
-            p.Text(text, 160, t, 340, t + 28, 12, kFg, TF_Center, 600);
-            Hit(160, t, 340, t + 28, id);
+            p.Fill(bl, t, br, t + bh, bh / 2, MixColor(kTile, kTileHover, HoverAmt(id, c.now)));  // Full pill.
+            p.Text(text, bl, t, br, t + bh, 12, kFg, TF_Center, 600);
+            Hit(bl, t, br, t + bh, id);
         };
+        // Fixed rows: Pause and Stop take the first two slots, so nothing moves under the pointer but the label.
         if (active_) {
-            button(4, running_ ? L"Pause" : L"Resume", 66);
-            button(5, L"Stop", 102);
+            button(4, running_ ? L"Pause" : L"Resume", 56);
+            button(5, L"Stop", 92);
         } else {
             button(1, L"25 min focus", 56);
-            button(2, L"50 min focus", 90);
-            button(3, L"5 min break", 124);
+            button(2, L"50 min focus", 92);
+            button(3, L"5 min break", 128);
         }
     }
 protected:

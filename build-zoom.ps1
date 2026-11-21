@@ -1,5 +1,5 @@
 ﻿$s = $PSScriptRoot
-$id = 'local@edge-fullscreen-zoom'; $ver = '1.2'; $serial = '500003'
+$id = 'local@edge-fullscreen-zoom'; $ver = '1.3'; $serial = '500004'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $t = [IO.File]::ReadAllText("$s\$id.wh.cpp", $utf8)
 $comp = 'C:\Program Files\Windhawk\Compiler'

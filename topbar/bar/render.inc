@@ -21,6 +21,17 @@ RECT g_bubbleRect[kBubbles]{};  // As last painted: left, (centre: the island's 
 bool g_isDirty = false;  // The island needs drawing (see island.inc).
 float IslandMaxExpandedW();  // DIP, island.inc
 
+// Hover highlight (window.inc SetHover): the one under the pointer fades in, the one it left fades out.
+int g_hoverOutId = H_none;
+Spring g_hoverIn, g_hoverOut;  // 0..1 opacity of each highlight, on the QUICK spring.
+bool HoverSettled() { return g_hoverIn.Settled() && g_hoverOut.Settled(); }
+// Forgets the highlight at once, without a fade (the bar is hiding, or the pointer is gone with it).
+void ResetHover() {
+    g_hoverId = g_hoverOutId = H_none;
+    g_hoverIn.Snap(0.0f);
+    g_hoverOut.Snap(0.0f);
+}
+
 enum class CmdKind { Hover, Text, Icon, Avatar, Person, Pixmap, Tray };
 
 struct Cmd {
@@ -106,25 +117,33 @@ void Layout(int W, int H) {
     g_hits.clear();
     for (bool& b : g_hasBubble) b = false;
 
+    // Every edge lands on a whole device pixel (no blurred half-pixel edges at 125 or 150 %): sizes and
+    // spacings are rounded once here, and widths are rounded per item, so positions stay whole as they add up.
     const float bubbleH = roundf(kPillH * s);
     const float by = floorf((H - bubbleH) / 2.0f);
-    const float itemH = bubbleH - 4.0f * s;
-    const float itemY = by + 2.0f * s;
+    const float inset = roundf(2.0f * s);  // hover highlight inside the bubble, concentric with it
+    const float itemH = bubbleH - 2.0f * inset;
+    const float itemY = by + inset;
     const float cy = by + bubbleH / 2.0f;
     const float icon = roundf(kItem * s);
-    const float pad = kItemPad * s;
-    const float gap = kGap * s;
-    const float margin = kBubbleMargin * s;
-    const float bpad = kBubblePad * s;
+    const float pad = roundf(kItemPad * s);
+    const float gap = roundf(kGap * s);
+    const float margin = roundf(kBubbleMargin * s);
+    const float bpad = roundf(kBubblePad * s);
     g_bubbleRadius = bubbleH / 2.0f;
+    const float itemRadius = itemH / 2.0f;  // Bubbles are pills, so their highlights are pills too.
 
     auto addHit = [&](float x, float y, float w, float h, float radius, Action action, int id, int data = 0) {
+        x = roundf(x);
+        w = roundf(w);
         g_hits.push_back({{(LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h)}, action, id, data});
-        if (id == g_hoverId) {
+        const float alpha = id == g_hoverId ? g_hoverIn.x : id == g_hoverOutId ? g_hoverOut.x : 0.0f;
+        if (id != H_none && alpha > 0.004f) {
             Cmd c;
             c.kind = CmdKind::Hover;
             c.r = D2D1::RectF(x, y, x + w, y + h);
             c.radius = radius;
+            c.alpha = std::min(alpha, 1.0f);
             g_cmds.push_back(c);
         }
     };
@@ -158,9 +177,9 @@ void Layout(int W, int H) {
     // Right bubble: tray icons, Bluetooth, Wi-Fi, battery, settings, bell, laid out from the right edge.
     float right = W - margin - bpad;
     auto iconItem = [&](IconId id, Action action, int hitId) {
-        const float w = IconGeometries::Width(id, icon) + 2 * pad;
+        const float w = roundf(IconGeometries::Width(id, icon) + 2 * pad);
         right -= w;
-        addHit(right, itemY, w, itemH, kItemRadius * s, action, hitId);
+        addHit(right, itemY, w, itemH, itemRadius, action, hitId);
         iconCmd(id, right + w / 2.0f, cy, icon);
         right -= gap;
     };
@@ -175,9 +194,9 @@ void Layout(int W, int H) {
         const IconId battery = BatteryIcon();
         const float batteryW = IconGeometries::Width(battery, icon);
         const float boltW = g_charging ? IconGeometries::Width(I_bolt, icon) + space : 0.0f;
-        const float w = boltW + batteryW + space + labelW + 2 * pad;
+        const float w = ceilf(boltW + batteryW + space + labelW + 2 * pad);
         right -= w;
-        addHit(right, itemY, w, itemH, kItemRadius * s, Action::QuickSettings, H_battery);
+        addHit(right, itemY, w, itemH, itemRadius, Action::QuickSettings, H_battery);
         float x = right + pad;
         if (g_charging) {
             iconCmd(I_bolt, x + IconGeometries::Width(I_bolt, icon) / 2.0f, cy, icon);
@@ -185,7 +204,7 @@ void Layout(int W, int H) {
         }
         iconCmd(battery, x + batteryW / 2.0f, cy, icon);
         x += batteryW + space;
-        text(label, x, itemY, labelW + 2, itemH);
+        text(label, roundf(x), itemY, labelW + 2, itemH);
         right -= gap;
     }
     iconItem(g_connected ? I_wifi : I_offline, Action::Wifi, H_wifi);
@@ -196,7 +215,7 @@ void Layout(int W, int H) {
         }
         const float w = icon + 2 * pad;
         right -= w;
-        addHit(right, itemY, w, itemH, kItemRadius * s, Action::TrayIcon, H_trayBase + g_tray[i].uid, i);
+        addHit(right, itemY, w, itemH, itemRadius, Action::TrayIcon, H_trayBase + g_tray[i].uid, i);
         image(CmdKind::Tray, g_tray[i].pix, right + pad, cy - icon / 2.0f, icon);
         right -= gap;
     }
@@ -206,10 +225,10 @@ void Layout(int W, int H) {
     // Left bubble: user, separator, app, separator, title. It gives way to the pill as it grows.
     float left = margin + bpad;
     const float slot = icon + 2 * pad;
-    addHit(left, itemY, slot, itemH, kItemRadius * s, Action::Profile, H_profile);
-    const float avatarY = cy - icon / 2.0f;
+    addHit(left, itemY, slot, itemH, itemRadius, Action::Profile, H_profile);
+    const float avatarY = roundf(cy - icon / 2.0f);
     if (g_avatar) {
-        image(CmdKind::Avatar, g_avatar, left + pad, avatarY, icon, kItemRadius * s);
+        image(CmdKind::Avatar, g_avatar, left + pad, avatarY, icon, icon / 2.0f);  // round, like the pill around it
     } else {
         Cmd c;
         c.kind = CmdKind::Person;
@@ -228,7 +247,7 @@ void Layout(int W, int H) {
             text(str, left + pad, itemY, w + 2, itemH);
             drawnRight = left + pad + w;
         }
-        left += w + 2 * pad + gap;
+        left = roundf(left + w + 2 * pad + gap);
     };
     textItem(L"|");
     if (!g_appName.empty()) {
@@ -237,12 +256,12 @@ void Layout(int W, int H) {
             drawnRight = std::max(drawnRight, left + pad + icon);
         }
         const float nameW = g_text.Measure(g_appName);
-        const float nameX = left + pad + icon + g_text.Measure(L"  ");
+        const float nameX = roundf(left + pad + icon + g_text.Measure(L"  "));
         if (nameX + nameW < limit) {
             text(g_appName, nameX, itemY, nameW + 2, itemH);
             drawnRight = nameX + nameW;
         }
-        left = nameX + nameW + pad + gap;
+        left = roundf(nameX + nameW + pad + gap);
     }
     if (!g_title.empty()) {
         textItem(L"-");
@@ -252,7 +271,7 @@ void Layout(int W, int H) {
             drawnRight = titleX + std::min(g_text.Measure(g_title), limit - titleX);
         }
     }
-    g_bubbles[0] = D2D1::RectF(margin, by, drawnRight + bpad, by + bubbleH);
+    g_bubbles[0] = D2D1::RectF(margin, by, ceilf(drawnRight + bpad), by + bubbleH);
     g_hasBubble[0] = true;
 }
 
@@ -282,7 +301,7 @@ void DrawFrame(ID2D1RenderTarget* rt) {
     for (const Cmd& c : g_cmds) {
         switch (c.kind) {
             case CmdKind::Hover:
-                color(kTile);  // The theme's hover: Start's tile.
+                color(kTile, c.alpha);  // The theme's hover: Start's tile, faded in and out (SetHover).
                 rt->FillRoundedRectangle(D2D1::RoundedRect(c.r, c.radius, c.radius), brush);
                 break;
             case CmdKind::Text: {

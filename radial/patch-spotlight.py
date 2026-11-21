@@ -2,7 +2,7 @@
 # The keyboard hook swallows Alt+Space (apps would open their window menu) and the UI
 # thread then sends Win+S, after cancelling the Alt menu and releasing Alt for the system.
 import os
-os.chdir(r'D:\backups\windhawk-2026-11-06\src')
+os.chdir(os.environ.get('RS_ROOT') or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 p = 'radial-window-switcher.wh.cpp'
 s = open(p, encoding='utf-8').read()
 assert 'altSpaceSearch' not in s, 'already patched'

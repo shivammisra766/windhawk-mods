@@ -5,7 +5,7 @@ $s = $PSScriptRoot
 $out = "$s\install-lookup-result.txt"
 $log = @()
 try {
-  $id = 'radial-window-switcher'; $ver = '1.0.0'; $serial = '685942'; $dll = "$($id)_$($ver)_$serial.dll"
+  $id = 'radial-window-switcher'; $ver = '1.0.0'; $serial = '685943'; $dll = "$($id)_$($ver)_$serial.dll"
   reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-lookup-$serial.reg" /y | Out-Null
   if (-not (Test-Path "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-lookup-$serial.reg")) { throw "registry backup failed" }
   Copy-Item "$s\build\64\$dll" "C:\ProgramData\Windhawk\Engine\Mods\64\$dll" -Force

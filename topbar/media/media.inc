@@ -85,7 +85,11 @@ public:
     }
 
     bool Animating(View v) const override {
-        return v == View::Dashboard && snap_ && (snap_->playing || morph_ != (snap_->playing ? 1.0f : 0.0f));
+        if (!snap_) return false;
+        // Album art cross-fade, pill and page; DrawArt ends it. Bounded by time too, so a fade that is never
+        // drawn again (the track went away mid-fade) cannot keep the frame clock running.
+        if (prevHad_ && QpcSeconds() - artT0_ < kAmFadeIn + 0.05) return true;
+        return v == View::Dashboard && (snap_->playing || BarsLive() || !morph_.Settled() || !scrub_.Settled());
     }
 
     void OnVisibility(View v, bool shown) override {
@@ -114,6 +118,16 @@ private:
     void OnSnapshot() {
         auto old = snap_;
         snap_ = engine_.Snapshot();
+        // New art (or art gone): the old picture stays under the new one while it fades in.
+        if (!snap_->has) {  // Nothing plays any more: no fade to finish.
+            prevHad_ = false;
+            prevArtSrc_.reset();
+            artPrev_ = Img{};
+        } else if (old && old->has && old->art != snap_->art) {
+            prevArtSrc_ = old->art;
+            prevHad_ = true;
+            artT0_ = QpcSeconds();
+        }
         const bool presence = !old || old->has != snap_->has;
         const bool dockChange = !old || old->sources.size() != snap_->sources.size();
         if (snap_->has && snap_->trackSeq != lastSeq_) {
@@ -128,14 +142,19 @@ private:
         services_->WakeAnimation();
     }
 
-    // Collapsed: bars move at about 12 fps, only while the pill shows and music plays. Otherwise no timer.
+    // Collapsed: bars move at about 12 fps, only while the pill shows and music plays, and for the half
+    // second after a pause while they fall back to dots. Otherwise no timer.
     void UpdateTimer() {
-        const bool want = visPill_ && snap_ && snap_->has && snap_->playing;
+        const bool want = visPill_ && snap_ && snap_->has && (snap_->playing || BarsLive());
         if (want == timerOn_) return;
         timerOn_ = want;
         if (want) {
-            meter_.Reset();
-            services_->SetTimer(this, 80, [this] { Sample(); services_->Invalidate(); });
+            if (snap_->playing) meter_.Reset();
+            services_->SetTimer(this, 80, [this] {
+                Sample();
+                services_->Invalidate();
+                if (!snap_ || !snap_->playing) UpdateTimer();  // Stops itself once the bars are down.
+            });
         } else {
             services_->KillTimer(this);
             services_->Invalidate();
@@ -158,15 +177,20 @@ private:
 
     void Sample() {
         float peak = 0;
-        if (EnsureMeter()) {
+        if (snap_ && snap_->playing && EnsureMeter()) {
             if (FAILED(meter_->GetPeakValue(&peak))) { meter_.Reset(); peak = 0; }  // Default device changed: re-resolve.
         }
-        float v = std::min(1.0f, sqrtf(peak) * 1.15f);
-        if (!snap_ || !snap_->playing) v = 0;
+        float v = 0;
+        if (snap_ && snap_->playing) v = std::min(1.0f, sqrtf(peak) * 1.15f);
         const float prev = hist_[(histPos_ + kBarsHist - 1) % kBarsHist];
         v = v > prev ? prev * 0.3f + v * 0.7f : prev * 0.15f + v * 0.85f;  // Attack 0.7, release 0.85, as the old one.
+        if (v < 0.01f) v = 0;
         hist_[histPos_] = v;
         histPos_ = (histPos_ + 1) % kBarsHist;
+    }
+    bool BarsLive() const {
+        for (float h : hist_) if (h > 0) return true;
+        return false;
     }
 
     // ---- Images ----
@@ -208,10 +232,29 @@ private:
         c.brush->SetColor(col);
     }
 
+    // The current art, over the previous one while it fades in (fade-only curve), so a track change
+    // never pops. The previous picture is released once the fade is over.
     void DrawArt(const DrawCtx& c, D2D1_RECT_F r, float radius) {
+        if (prevHad_) {
+            const float t = AmFade(c.now, artT0_);
+            if (t < 1.0f) {
+                DrawArtLayer(c, r, radius, prevArtSrc_, artPrev_, 1.0f);
+                DrawArtLayer(c, r, radius, snap_->art, art_, t);
+                return;
+            }
+            prevHad_ = false;
+            prevArtSrc_.reset();
+            artPrev_ = Img{};
+        }
+        DrawArtLayer(c, r, radius, snap_->art, art_, 1.0f);
+    }
+
+    void DrawArtLayer(const DrawCtx& c0, D2D1_RECT_F r, float radius, const std::shared_ptr<const MArt>& a, Img& img, float k) {
+        DrawCtx c = c0;
+        c.alpha *= k;
         const float s = c.scale;
-        if (snap_->art) {
-            if (ID2D1Bitmap* b = BitmapFor(c.rt, art_, snap_->art)) { FillBitmapRounded(c.rt, b, r, radius * s, c.alpha); return; }
+        if (a) {
+            if (ID2D1Bitmap* b = BitmapFor(c.rt, img, a)) { FillBitmapRounded(c.rt, b, r, radius * s, c.alpha); return; }
         }
         SetCol(c, Accent(), 0.24f);
         c.rt->FillRoundedRectangle(D2D1::RoundedRect(r, radius * s, radius * s), c.brush);
@@ -229,15 +272,18 @@ private:
         const float s = c.scale;
         const float gap = 1.6f * s;
         const float bw = (w - (n - 1) * gap) / n;
+        const bool live = BarsLive();
         for (int i = 0; i < n; i++) {
-            if (!snap_->playing) {
+            if (!snap_->playing && !live) {
                 SetCol(c, kFg, 0.5f);
                 c.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + i * (bw + gap) + bw / 2, y + h / 2), bw / 2, bw / 2), c.brush);
                 continue;
             }
             const float amp = hist_[(histPos_ + kBarsHist - n + i + kBarsHist) % kBarsHist];
-            const float bh = std::max(3.0f * s, amp * 0.86f * h);
-            SetCol(c, Accent(), 0.45f + 0.5f * amp);
+            // Paused: the bars fall to the dots' size and colour, then the dots take over.
+            const float bh = std::max(snap_->playing ? 3.0f * s : bw, amp * 0.86f * h);
+            if (snap_->playing) SetCol(c, Accent(), 0.45f + 0.5f * amp);
+            else SetCol(c, kFg, 0.5f);
             const float bx = x + i * (bw + gap);
             c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bx, y + (h - bh) / 2, bx + bw, y + (h + bh) / 2), bw / 2, bw / 2), c.brush);
         }
@@ -305,9 +351,20 @@ private:
     void DrawPlayer(const DrawCtx& c) {
         const MSnap& m = *snap_;
         const float s = c.scale;
-        morph_ += (((m.playing ? 1.0f : 0.0f) - morph_) * std::min(1.0f, (float)c.dt * 14.0f));
-        if (fabsf(morph_ - (m.playing ? 1.0f : 0.0f)) < 0.01f) morph_ = m.playing ? 1.0f : 0.0f;
-        if (m.playing && c.now - lastSample_ >= 0.033) { Sample(); lastSample_ = c.now; }
+        // Play/pause morph and the scrubber's grab size on the quick spring, retargeted mid-way.
+        const float wantMorph = m.playing ? 1.0f : 0.0f, wantGrab = dragging_ ? 1.0f : 0.0f;
+        if (!morphInit_) { morphInit_ = true; morph_.Snap(wantMorph); }
+        if (morph_.target != wantMorph) {
+            if (morph_.Settled() && scrub_.Settled()) springT_ = c.now;
+            AmAim(morph_, wantMorph, kAmQuickK, kAmQuickC);
+        }
+        if (scrub_.target != wantGrab) {
+            if (morph_.Settled() && scrub_.Settled()) springT_ = c.now;
+            AmAim(scrub_, wantGrab, kAmQuickK, kAmQuickC);
+        }
+        AmStep(morph_, c.now, springT_);
+        springT_ = AmStep(scrub_, c.now, springT_);
+        if ((m.playing || BarsLive()) && c.now - lastSample_ >= 0.033) { Sample(); lastSample_ = c.now; }
 
         // Album wash: a soft radial of the accent from the top middle.
         {
@@ -357,14 +414,15 @@ private:
             const long long pos = CurPos();
             const float frac = (float)pos / (float)m.durMs;
             const auto tr = R(c, 72, 111.5f, 236, 5);
-            const float cx = tr.left + frac * (tr.right - tr.left), half = (dragging_ ? 3.5f : 2.5f) * s;
+            const float grab = std::clamp(scrub_.x, 0.0f, 1.0f);
+            const float cx = tr.left + frac * (tr.right - tr.left), half = (2.5f + 1.0f * grab) * s;
             SetCol(c, kTile, m.canSeek ? 1.0f : 0.5f);  // Track.
             c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left, (tr.top + tr.bottom) / 2 - half, tr.right, (tr.top + tr.bottom) / 2 + half), half, half), c.brush);
             SetCol(c, Accent(), m.canSeek ? 1.0f : 0.5f);
             c.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left, (tr.top + tr.bottom) / 2 - half, cx, (tr.top + tr.bottom) / 2 + half), half, half), c.brush);
             if (m.canSeek) {
-                const float rad = (dragging_ ? 6.5f : 4.5f) * s, my = (tr.top + tr.bottom) / 2;
-                if (dragging_) { SetCol(c, Accent(), 0.22f); c.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, my), rad * 2.2f, rad * 2.2f), c.brush); }
+                const float rad = (4.5f + 2.0f * grab) * s, my = (tr.top + tr.bottom) / 2;
+                if (grab > 0.01f) { SetCol(c, Accent(), 0.22f * grab); c.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, my), rad * 2.2f, rad * 2.2f), c.brush); }
                 SetCol(c, Accent());
                 c.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, my), rad + 1.6f * s, rad + 1.6f * s), c.brush);
                 SetCol(c, Rgb(255, 255, 255));
@@ -397,7 +455,7 @@ private:
             else SetCol(c, kTile, (hot ? 1.0f : 0.5f) * (b.enabled ? 1.0f : 0.5f));  // Skip buttons: half a tile until hovered.
             c.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cxm + b.dx * s, cyb), rad, rad), c.brush);
             SetCol(c, kFg, (big ? (hot ? 1.0f : 0.88f) : (hot ? 0.92f : 0.62f)) * (b.enabled ? 1.0f : 0.35f));
-            if (big) DrawPlayPause(c, cxm, cyb, 18 * s * (down ? 0.87f : 1.0f), morph_);
+            if (big) DrawPlayPause(c, cxm, cyb, 18 * s * (down ? 0.87f : 1.0f), std::clamp(morph_.x, 0.0f, 1.0f));
             else DrawSkip(c, cxm + b.dx * s, cyb, 12 * s * (down ? 0.87f : 1.0f), b.z == Z_next);
         }
 
@@ -474,13 +532,18 @@ private:
     unsigned lastSeq_ = ~0u;
     bool autoExpand_ = true, visPill_ = false, visDash_ = false, timerOn_ = false;
     std::wstring blocklist_;
-    Img art_;
+    Img art_, artPrev_;
+    std::shared_ptr<const MArt> prevArtSrc_;  // The art being faded out, until the fade is over.
+    bool prevHad_ = false;
+    double artT0_ = 0;
     std::unordered_map<std::wstring, Img> srcImg_;
     Com<IMeterInfo> meter_;
     float hist_[kBarsHist] = {};
     int histPos_ = 0;
     double lastSample_ = 0;
-    float morph_ = 0;
+    Spring morph_, scrub_;  // Play/pause morph 0..1; scrubber grab 0..1.
+    bool morphInit_ = false;
+    double springT_ = 0;
     Zone hover_ = Z_none, pressed_ = Z_none;
     bool dragging_ = false;
     float dragFrac_ = 0;
