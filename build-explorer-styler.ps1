@@ -4,7 +4,7 @@ param([switch]$CheckOnly)
 # The source @id is the bare id (file-explorer-styler); files and the registry key keep local@.
 # Run through D:\build-rounds\windhawk\tools\locked.ps1. -CheckOnly stops at a syntax check and writes no DLL.
 $s = $PSScriptRoot
-$id = 'local@file-explorer-styler'; $ver = '1.7.2.1'; $serial = '950001'
+$id = 'local@file-explorer-styler'; $ver = '1.7.2.2'; $serial = '950004'
 $utf8 = New-Object Text.UTF8Encoding($false)
 $t = [IO.File]::ReadAllText("$s\$id.wh.cpp", $utf8)
 if ($t -notmatch '(?m)^// @id\s+file-explorer-styler\s*$') { throw 'source @id must be file-explorer-styler' }

@@ -20,7 +20,7 @@ hands every reference the diagnostics still hold for that thread back, so the cl
 import sys
 from pathlib import Path
 
-VERSION = '1.7.2.1'
+VERSION = '1.7.2.2'
 HERE = Path(__file__).resolve().parent
 src = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / 'windows-11-file-explorer-styler.orig.wh.cpp'
 dst = Path(sys.argv[2]) if len(sys.argv) > 2 else HERE.parent / 'local@file-explorer-styler.wh.cpp'
@@ -379,6 +379,28 @@ sub('    WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExW_Hook,\n
     '                                   &CreateWindowExW_Original);\n\n'
     '    WindhawkUtils::SetFunctionHook(DestroyWindow, DestroyWindow_Hook,\n'
     '                                   &DestroyWindow_Original);\n', 'destroy hook')
+
+# 4. The root cause on this machine (found 2026-11-21): WinUI 3.2 (Windows App Runtime CBS 2, Microsoft.UI.Xaml.dll
+#    3.2.1.2605) gave IXamlDiagnosticsTestHooks a new IID. The upstream IID {735941A2-...} is only in the system
+#    UWP Windows.UI.Xaml.dll now, so the QueryInterface failed with E_NOINTERFACE and NO reference was ever handed
+#    back (upstream logs "elements will be leaked"; the fork's close path counted 0 released of ~1650). The new IID
+#    {7776037B-CBBE-4DE1-AD6F-0DBF1D5817B4} was confirmed with Microsoft's public PDB for that DLL: on the
+#    XamlDiagnostics object its vtable slot 3 is XamlDiagnostics::UnregisterInstance(unsigned __int64) and slot 4
+#    TryGetDispatcherQueueForObject, the same layout as the struct above. Try upstream's IID first, then this one.
+sub('''    HRESULT hr = m_XamlDiagnostics->QueryInterface(IID_IXamlDiagnosticsTestHooks, m_XamlDiagnosticsTestHooks.put_void());
+    if (FAILED(hr)) {
+''', '''    HRESULT hr = m_XamlDiagnostics->QueryInterface(IID_IXamlDiagnosticsTestHooks, m_XamlDiagnosticsTestHooks.put_void());
+    if (FAILED(hr)) {
+        // local@file-explorer-styler fork: WinUI 3.2 moved the interface to a new IID (same methods and order).
+        static constexpr GUID IID_IXamlDiagnosticsTestHooks_WinUI32 =
+            {0x7776037b, 0xcbbe, 0x4de1, {0xad, 0x6f, 0x0d, 0xbf, 0x1d, 0x58, 0x17, 0xb4}};
+        hr = m_XamlDiagnostics->QueryInterface(IID_IXamlDiagnosticsTestHooks_WinUI32, m_XamlDiagnosticsTestHooks.put_void());
+        if (SUCCEEDED(hr)) {
+            Wh_Log(L"IXamlDiagnosticsTestHooks found under the WinUI 3.2 IID");
+        }
+    }
+    if (FAILED(hr)) {
+''', 'test hooks iid')
 
 out = text.replace('\n', '\r\n') if crlf else text
 dst.write_bytes(out.encode('utf-8'))

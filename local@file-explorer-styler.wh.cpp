@@ -2,7 +2,7 @@
 // @id              file-explorer-styler
 // @name            Windows 11 File Explorer Styler (leak-fix fork)
 // @description     Local fork of windows-11-file-explorer-styler 1.7.2: frees closed windows' XAML trees (Explorer memory leak)
-// @version         1.7.2.1
+// @version         1.7.2.2
 // @author          m417z
 // @github          https://github.com/m417z
 // @twitter         https://twitter.com/m417z
@@ -1897,6 +1897,15 @@ VisualTreeWatcher::VisualTreeWatcher(winrt::com_ptr<IUnknown> site) :
     Wh_Log(L"Constructing VisualTreeWatcher");
 
     HRESULT hr = m_XamlDiagnostics->QueryInterface(IID_IXamlDiagnosticsTestHooks, m_XamlDiagnosticsTestHooks.put_void());
+    if (FAILED(hr)) {
+        // local@file-explorer-styler fork: WinUI 3.2 moved the interface to a new IID (same methods and order).
+        static constexpr GUID IID_IXamlDiagnosticsTestHooks_WinUI32 =
+            {0x7776037b, 0xcbbe, 0x4de1, {0xad, 0x6f, 0x0d, 0xbf, 0x1d, 0x58, 0x17, 0xb4}};
+        hr = m_XamlDiagnostics->QueryInterface(IID_IXamlDiagnosticsTestHooks_WinUI32, m_XamlDiagnosticsTestHooks.put_void());
+        if (SUCCEEDED(hr)) {
+            Wh_Log(L"IXamlDiagnosticsTestHooks found under the WinUI 3.2 IID");
+        }
+    }
     if (FAILED(hr)) {
         Wh_Log(L"IXamlDiagnosticsTestHooks is unavailable, elements will be leaked: %08X", hr);
     }
