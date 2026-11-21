@@ -13,7 +13,7 @@
 // @description:ko-KR macOS처럼 마우스를 올리면 작업 표시줄 아이콘이 애니메이션됩니다
 // @description:pt-BR Anima os ícones da barra de tarefas ao passar o mouse, como no macOS
 // @description:it-IT Anima le icone della barra delle applicazioni al passaggio del mouse, come su macOS
-// @version           1.9.3-seelenwave
+// @version           1.9.4-seelenwave
 // @author            Ph0en1x-dev
 // @github            https://github.com/Ph0en1x-dev
 // @include           explorer.exe
@@ -452,6 +452,11 @@ static bool IsAppRunning(FrameworkElement const& button) {
 // Bounce on left click, using the routed event so handled clicks still count.
 static std::vector<std::pair<winrt::weak_ref<FrameworkElement>, void*>> g_popHooked;
 static winrt::Windows::UI::Xaml::Input::PointerEventHandler g_popHandler{nullptr};
+// 1.9.4: the handler is boxed ONCE and the same object goes to AddHandler and RemoveHandler. box_value on a
+// delegate makes a new wrapper per call, so 1.9.3 and older removed nothing: after an unload the handler stayed on
+// every dock icon and the next click on one called into the unloaded DLL (Explorer crash 2026-11-21 14:50, AV in
+// Windows.UI.Xaml.dll reading the delegate vtable of the old DLL).
+static winrt::Windows::Foundation::IInspectable g_popHandlerBoxed{nullptr};
 
 static void OnDockPointerReleased(winrt::Windows::Foundation::IInspectable const& sender,
                                   winrt::Windows::UI::Xaml::Input::PointerRoutedEventArgs const& args) {
@@ -488,19 +493,23 @@ static void HookPopClick(FrameworkElement const& el) {
     for (auto const& h : g_popHooked) {
         if (h.second == key) return;
     }
-    if (!g_popHandler) g_popHandler = winrt::Windows::UI::Xaml::Input::PointerEventHandler(&OnDockPointerReleased);
-    el.AddHandler(UIElement::PointerReleasedEvent(), winrt::box_value(g_popHandler), true);
+    if (!g_popHandlerBoxed) {
+        g_popHandler = winrt::Windows::UI::Xaml::Input::PointerEventHandler(&OnDockPointerReleased);
+        g_popHandlerBoxed = winrt::box_value(g_popHandler);
+    }
+    el.AddHandler(UIElement::PointerReleasedEvent(), g_popHandlerBoxed, true);
     g_popHooked.emplace_back(winrt::make_weak(el), key);
 }
 
 static void UnhookPopClicks() {
     for (auto const& h : g_popHooked) {
         auto el = h.first.get();
-        if (el && g_popHandler) {
-            try { el.RemoveHandler(UIElement::PointerReleasedEvent(), winrt::box_value(g_popHandler)); } catch (...) {}
+        if (el && g_popHandlerBoxed) {
+            try { el.RemoveHandler(UIElement::PointerReleasedEvent(), g_popHandlerBoxed); } catch (...) {}
         }
     }
     g_popHooked.clear();
+    g_popHandlerBoxed = nullptr;
     g_popHandler = nullptr;
     g_pops.clear();
 }
