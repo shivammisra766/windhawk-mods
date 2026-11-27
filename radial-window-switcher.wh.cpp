@@ -2407,6 +2407,8 @@ static bool LkIsNonLatinLetter(wchar_t c) {
     if (c >= 0x3000 && c <= 0x303F) return false;  // CJK punctuation
     if (c >= 0xD800 && c <= 0xDFFF) return false;  // surrogates (emoji)
     if (c >= 0xFE00 && c <= 0xFE6F) return false;  // variation selectors, small forms
+    if (c >= 0xE000 && c <= 0xF8FF) return false;  // private use: icon fonts
+    if (c >= 0xFFF0) return false;                 // specials: U+FFFC object, U+FFFD
     if (c >= 0xFF00 && c <= 0xFF0F) return false;
     if (c == 0x0964 || c == 0x0965) return false;  // Devanagari danda
     return true;
@@ -2525,7 +2527,26 @@ struct LkHit {
     RECT rect{};
     bool fromSelection = false;
     bool isImage = false;  // rect = the picture
+    bool isObject = false;  // isImage: an icon, image or control (or the spot) rather than a picture
 };
+
+// `r` grown about its centre to at least minW x minH, inside the monitor.
+static RECT LkAtLeast(RECT r, int minW, int minH) {
+    int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    int w = std::max<int>(r.right - r.left, minW), h = std::max<int>(r.bottom - r.top, minH);
+    RECT o{cx - w / 2, cy - h / 2, cx - w / 2 + w, cy - h / 2 + h};
+    MONITORINFO mi{sizeof(mi)};
+    POINT c{cx, cy};
+    if (GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST), &mi)) {
+        const RECT& m = mi.rcMonitor;
+        if (o.left < m.left) OffsetRect(&o, m.left - o.left, 0);
+        if (o.right > m.right) OffsetRect(&o, m.right - o.right, 0);
+        if (o.top < m.top) OffsetRect(&o, 0, m.top - o.top);
+        if (o.bottom > m.bottom) OffsetRect(&o, 0, m.bottom - o.bottom);
+        IntersectRect(&o, &o, &m);
+    }
+    return o;
+}
 
 static const CLSID kLkClsidCUIAutomation = {
     0xff48dba4, 0x60ef, 0x4201, {0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}};
@@ -2640,6 +2661,45 @@ static bool LkUiaImageAt(IUIAutomationTreeWalker* walker, IUIAutomationElement* 
 // most likely is when the app doesn't call it an image.
 static thread_local RECT g_lkElemRect;
 
+// The embedded object (U+FFFC) in `r` under the pointer, as a picture to read.
+static bool LkUiaObjectAt(IUIAutomationTextRange* r, POINT pt, LkHit& hit) {
+    RECT best{};
+    std::wstring name;
+    winrt::com_ptr<IUIAutomationElementArray> kids;
+    if (SUCCEEDED(r->GetChildren(kids.put())) && kids) {
+        int n = 0;
+        kids->get_Length(&n);
+        for (int i = 0; i < n && i < 8; i++) {
+            winrt::com_ptr<IUIAutomationElement> e;
+            if (FAILED(kids->GetElement(i, e.put())) || !e) continue;
+            RECT er{};
+            if (FAILED(e->get_CurrentBoundingRectangle(&er)) || er.right - er.left < 8 ||
+                er.bottom - er.top < 8) {
+                continue;
+            }
+            RECT pad = er;
+            InflateRect(&pad, 6, 6);
+            if (!PtInRect(&pad, pt)) continue;
+            best = er;
+            BSTR nb = nullptr;
+            if (SUCCEEDED(e->get_CurrentName(&nb))) name = LkCollapseSpace(LkBstr(nb));
+            break;
+        }
+    }
+    if (IsRectEmpty(&best)) {
+        SAFEARRAY* sa = nullptr;
+        RECT rc{};
+        if (SUCCEEDED(r->GetBoundingRectangles(&sa)) && LkRectsContain(sa, pt, 6, &rc)) best = rc;
+    }
+    if (IsRectEmpty(&best)) return false;
+    hit = {};
+    hit.isImage = true;
+    hit.isObject = true;
+    hit.rect = LkAtLeast(best, 200, 140);
+    hit.context = name.substr(0, 200);
+    return true;
+}
+
 static bool LkUiaWordAt(POINT pt, LkHit& hit) {
     g_lkElemRect = {};
     winrt::com_ptr<IUIAutomation> uia;
@@ -2753,8 +2813,15 @@ static bool LkUiaWordAt(POINT pt, LkHit& hit) {
     if (FAILED(r->ExpandToEnclosingUnit(TextUnit_Word))) return false;
     BSTR b = nullptr;
     r->GetText(120, &b);
-    std::wstring t = LkCleanWord(LkBstr(b));
-    if (t.empty()) return false;
+    std::wstring raw = LkBstr(b);
+    std::wstring t = LkCleanWord(raw);
+    if (t.empty()) {
+        if (raw.find(L'\xFFFC') != std::wstring::npos && LkUiaObjectAt(r.get(), pt, hit)) {
+            return true;
+        }
+        LkWhy(L"UIA: no word under the pointer, only an object or symbols");
+        return false;
+    }
     SAFEARRAY* sa = nullptr;
     RECT rc{};
     // RangeFromPoint returns the nearest text even far from the pointer.
@@ -3680,8 +3747,14 @@ static bool LkOllamaStream(UINT gen, const std::string& body, std::wstring& text
 
 static bool LkOllamaDescribe(const LkJob& job, const std::string& jpeg, std::wstring& text) {
     std::wstring prompt =
-        L"Describe what this picture shows in two or three short sentences, in plain English. "
-        L"If it contains important text, quote it. No preamble.";
+        job.word == L"object"
+            ? L"This is the part of the user's screen they pointed at; what they pointed at is in "
+              L"the middle (an icon, button, image or other element). Say what it is and what it is "
+              L"for, in one to three short sentences of plain English. If it contains text, quote "
+              L"it. No preamble."
+            : L"Describe what this picture shows in two or three short sentences, in plain English. "
+              L"If it contains important text, quote it. No preamble.";
+    if (!job.context.empty()) prompt += L" The app labels it \"" + job.context + L"\".";
     std::string body = std::string("{\"model\":\"") + kLookupVisionModel + "\",\"prompt\":\"" +
                        LkJsonEscape(prompt) + "\",\"images\":[\"" + LkBase64(jpeg) +
                        "\"],\"stream\":true,\"think\":false,\"keep_alive\":" + kLookupKeepAlive + ","
@@ -3841,17 +3914,25 @@ static void LkRunLookup(const LkJob& job) {
     }
     if (!LkCurrent(job.gen)) return;  // superseded by a newer tap
     // No word, and next to no text around the pointer: most likely a picture.
-    if (!ok && (!IsRectEmpty(&g_lkElemRect) || (ocrWords >= 0 && ocrWords <= 3))) {
+    if (!ok) {
         hit = {};
         hit.isImage = true;
         if (!IsRectEmpty(&g_lkElemRect)) {
             hit.rect = g_lkElemRect;
             via = L"element";
-        } else {
+        } else if (ocrWords <= 3) {
             hit.rect = LkAreaAround(job.pt);
             via = L"area";
+        } else {
+            // Text around, none under the pointer: an icon or control among text.
+            RECT at{job.pt.x, job.pt.y, job.pt.x, job.pt.y};
+            hit.rect = LkAtLeast(at, 320, 220);
+            hit.isObject = true;
+            via = L"spot";
         }
         ok = true;
+    } else if (hit.isObject) {
+        via = L"object";
     }
     if (ok && hit.isImage) {
         std::string jpeg;
@@ -3872,6 +3953,8 @@ static void LkRunLookup(const LkJob& job) {
         auto* vj = new LkJob{job.gen, job.pt};
         vj->mode = LkMode::Image;
         vj->jpeg = std::move(jpeg);
+        if (hit.isObject) vj->word = L"object";
+        vj->context = hit.context;
         LkStartThread(LkVisionThread, vj);
         return;
     }
