@@ -13,7 +13,7 @@
 // @description:ko-KR macOS처럼 마우스를 올리면 작업 표시줄 아이콘이 애니메이션됩니다
 // @description:pt-BR Anima os ícones da barra de tarefas ao passar o mouse, como no macOS
 // @description:it-IT Anima le icone della barra delle applicazioni al passaggio del mouse, come su macOS
-// @version           1.9.4-seelenwave
+// @version           1.9.6-seelenwave
 // @author            Ph0en1x-dev
 // @github            https://github.com/Ph0en1x-dev
 // @include           explorer.exe
@@ -581,6 +581,133 @@ static void SetShelfGrowth(FrameworkElement const& shelf, double width, double h
     shelf.Margin(m);
 }
 
+// 1.9.5: writes the taskbar's layout (class, name, x, width, visibility) to %TEMP%\dock-layout.txt once per
+// load, so a gap or a stray element in the dock can be read instead of guessed.
+static void DumpDockLayout(FrameworkElement const& frame) {
+    if (!frame) return;
+    wchar_t path[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, path);
+    if (!n || n > MAX_PATH - 20) return;
+    wcscat_s(path, L"dock-layout.txt");
+    FILE* f = _wfopen(path, L"w, ccs=UTF-8");
+    if (!f) return;
+    int lines = 0;
+    std::function<void(FrameworkElement const&, int)> walk = [&](FrameworkElement const& e, int depth) {
+        if (!e || depth > 14 || lines > 1500) return;
+        double x = 0;
+        try {
+            x = e.TransformToVisual(frame).TransformPoint({0, 0}).X;
+        } catch (...) {
+        }
+        std::wstring name;
+        try {
+            name = std::wstring(winrt::Windows::UI::Xaml::Automation::AutomationProperties::GetName(e));
+        } catch (...) {
+        }
+        fwprintf(f, L"%*s%s #%s '%s' x=%.1f w=%.1f h=%.1f vis=%d op=%.2f\n", depth * 2, L"",
+                 winrt::get_class_name(e).c_str(), e.Name().c_str(), name.substr(0, 60).c_str(), x,
+                 e.ActualWidth(), e.ActualHeight(), e.Visibility() == Visibility::Visible ? 1 : 0,
+                 e.Opacity());
+        lines++;
+        int c = VisualTreeHelper::GetChildrenCount(e);
+        for (int i = 0; i < c; i++) {
+            auto ch = VisualTreeHelper::GetChild(e, i).try_as<FrameworkElement>();
+            if (ch) walk(ch, depth + 1);
+        }
+    };
+    try {
+        walk(frame, 0);
+    } catch (...) {
+    }
+    fclose(f);
+}
+
+// 1.9.6: the taskbar can keep a button it no longer shows (a console window handed off to Windows Terminal
+// leaves a "Windows PowerShell" button): it parks the button off-screen at x = -10000 but its layout still
+// keeps the button's slot, which shows as an empty space at the dock's right end. The slot can't be removed
+// (the layout ignores the button's own width), so while a parked button exists the button row gets a negative
+// right margin of exactly the empty space between its last shown button and its end; the dock shrinks to fit.
+static winrt::weak_ref<FrameworkElement> g_parkRow, g_parkFrame;
+static winrt::event_token g_parkToken{};
+static bool g_parkBusy = false, g_parkMarginSet = false, g_parkDump = false;
+static Thickness g_parkOrigMargin{};
+static void DumpDockLayout(FrameworkElement const& frame);
+
+static void FixParkedButtons() {
+    if (g_parkBusy || g_unloading) return;
+    auto row = g_parkRow.get();
+    if (!row) return;
+    g_parkBusy = true;
+    try {
+        if (g_parkDump) {
+            // The layout after the last change, for checking.
+            g_parkDump = false;
+            DumpDockLayout(g_parkFrame.get());
+        }
+        int c = VisualTreeHelper::GetChildrenCount(row);
+        bool parked = false;
+        double lastRight = 0, extX = -1;
+        for (int i = 0; i < c; i++) {
+            auto ch = VisualTreeHelper::GetChild(row, i).try_as<FrameworkElement>();
+            if (!ch) continue;
+            auto cls = winrt::get_class_name(ch);
+            double x = ch.TransformToVisual(row).TransformPoint({0, 0}).X;
+            if (cls == L"Taskbar.TaskbarExtensionElement") {
+                extX = x;
+            } else if (x < -5000.0) {
+                if (cls == L"Taskbar.TaskListButton") parked = true;
+            } else if (ch.Visibility() == Visibility::Visible && ch.ActualWidth() > 0) {
+                lastRight = std::max(lastRight, x + ch.ActualWidth());
+            }
+        }
+        double gap = parked && extX > 0 ? std::round(extX - lastRight) : 0.0;
+        if (gap < 2.0) gap = 0.0;
+        if (gap > 0.0) {
+            Thickness m = g_parkMarginSet ? row.Margin() : (g_parkOrigMargin = row.Margin());
+            double want = g_parkOrigMargin.Right - gap;
+            if (!g_parkMarginSet || std::abs(m.Right - want) > 0.5) {
+                m = g_parkOrigMargin;
+                m.Right = want;
+                row.Margin(m);
+                g_parkMarginSet = true;
+                g_parkDump = true;
+                Wh_Log(L"DockAnimation: parked taskbar button: row margin -%.1f", gap);
+            }
+        } else if (g_parkMarginSet && !parked) {
+            row.Margin(g_parkOrigMargin);
+            g_parkMarginSet = false;
+            g_parkDump = true;
+        }
+    } catch (...) {
+    }
+    g_parkBusy = false;
+}
+
+static void WatchParkedButtons(FrameworkElement const& frame) {
+    if (!frame || g_unloading) return;
+    if (g_parkRow.get()) return;
+    auto row = FindNamedDescendant(frame, L"TaskbarFrameRepeater");
+    if (!row) return;
+    g_parkRow = winrt::make_weak(row);
+    g_parkFrame = winrt::make_weak(frame);
+    g_parkMarginSet = false;
+    g_parkToken = row.LayoutUpdated([](auto const&, auto const&) { FixParkedButtons(); });
+    FixParkedButtons();
+}
+
+static void UnwatchParkedButtons() {
+    if (auto row = g_parkRow.get()) {
+        try {
+            row.LayoutUpdated(g_parkToken);
+            if (g_parkMarginSet) row.Margin(g_parkOrigMargin);
+        } catch (...) {
+        }
+    }
+    g_parkMarginSet = false;
+    g_parkRow = nullptr;
+    g_parkFrame = nullptr;
+}
+
 void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, double dtSec) {
     const size_t n = ctx.icons.size();
     std::vector<double> scales(n, 1.0);
@@ -1015,6 +1142,7 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
 
     auto taskbarFrame = ctx.taskbarFrame.get();
     if (!taskbarFrame) return;
+    WatchParkedButtons(taskbarFrame);
 
     auto IsTaskListButtonExact = [&](FrameworkElement const& e) -> bool {
         if (!e) return false;
@@ -1209,7 +1337,10 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
     auto host = ctx.iconHost.get();
     if (!host) {
         host = FindSmartHost();
-        if (host) ctx.iconHost = host;
+        if (host) {
+            ctx.iconHost = host;
+            DumpDockLayout(taskbarFrame);
+        }
     }
 
     try {
@@ -1694,6 +1825,10 @@ void Wh_ModBeforeUninit() {
     auto teardownOnUiThread = [](PVOID) {
         try {
             UnhookPopClicks();
+        } catch (...) {
+        }
+        try {
+            UnwatchParkedButtons();
         } catch (...) {
         }
         try {
