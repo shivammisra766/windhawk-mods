@@ -2326,6 +2326,11 @@ static void OnGestureStart() {
 constexpr wchar_t kLookupWordNet[] = L"D:\\lookup\\wordnet.tsv";
 constexpr wchar_t kLookupOllamaExe[] = L"D:\\ai\\bin\\ollama\\ollama.exe";
 constexpr char kLookupModel[] = "qwen3:1.7b";
+// Pictures: a small vision model, same on-demand load and unload as the text model.
+constexpr char kLookupVisionModel[] = "qwen3.5:4b";
+// Seconds a model stays loaded after a lookup: the next one within that time skips the load.
+constexpr char kLookupKeepAlive[] = "\"45s\"";
+constexpr int kLookupImageSide = 384;  // longest side sent to the vision model, px
 constexpr wchar_t kLookupClassName[] = L"RadialLookupPopover";
 
 constexpr ULONGLONG kTapMaxMs = 280;   // all three fingers down and up within
@@ -2429,9 +2434,10 @@ static int LkWordCount(const std::wstring& s) {
 // Word: an English (Latin-script) word or short phrase, "in this sentence".
 // Native: a Hindi (Devanagari) word or short phrase, its English meaning plus
 //         "in this sentence".
-// Phrase: more than 4 words, or another script: an English translation and
-//         what it means. No dictionary or Wikipedia for these.
-enum class LkMode { Word, Native, Phrase };
+// Phrase: more than 4 words, or another script: an English translation (when
+//         it isn't English) and an explanation. No dictionary or Wikipedia.
+// Image: a picture under the pointer, described by the vision model.
+enum class LkMode { Word, Native, Phrase, Image };
 
 static LkMode LkModeFor(const std::wstring& t) {
     if (LkWordCount(t) > 4) return LkMode::Phrase;
@@ -2518,6 +2524,7 @@ struct LkHit {
     std::wstring word, context;
     RECT rect{};
     bool fromSelection = false;
+    bool isImage = false;  // rect = the picture
 };
 
 static const CLSID kLkClsidCUIAutomation = {
@@ -2593,7 +2600,48 @@ static std::wstring LkParagraphContext(IUIAutomationTextRange* r) {
     return LkSentenceAround(ptext, off, len);
 }
 
+// True for a window of a Chromium browser or app (Edge, Chrome, Electron).
+static bool LkIsChromium(POINT pt) {
+    HWND w = WindowFromPoint(pt);
+    if (!w) return false;
+    wchar_t cls[64]{};
+    GetClassNameW(w, cls, ARRAYSIZE(cls));
+    if (wcsncmp(cls, L"Chrome_", 7) == 0) return true;
+    HWND root = GetAncestor(w, GA_ROOT);
+    cls[0] = 0;
+    if (root) GetClassNameW(root, cls, ARRAYSIZE(cls));
+    return wcsncmp(cls, L"Chrome_", 7) == 0;
+}
+
+// A picture at least 48 px on each side among the element and its first
+// ancestors (a link or a thumbnail frame often wraps the image).
+static bool LkUiaImageAt(IUIAutomationTreeWalker* walker, IUIAutomationElement* start, POINT pt,
+                         RECT& out) {
+    winrt::com_ptr<IUIAutomationElement> el;
+    el.copy_from(start);
+    for (int i = 0; i < 4 && el; i++) {
+        CONTROLTYPEID ct = 0;
+        RECT r{};
+        if (SUCCEEDED(el->get_CurrentControlType(&ct)) && ct == UIA_ImageControlTypeId &&
+            SUCCEEDED(el->get_CurrentBoundingRectangle(&r)) && r.right - r.left >= 48 &&
+            r.bottom - r.top >= 48 && PtInRect(&r, pt)) {
+            out = r;
+            return true;
+        }
+        if (!walker) break;
+        winrt::com_ptr<IUIAutomationElement> parent;
+        if (FAILED(walker->GetParentElement(el.get(), parent.put()))) break;
+        el = parent;
+    }
+    return false;
+}
+
+// The UI element under the pointer, when it is picture-sized: where a picture
+// most likely is when the app doesn't call it an image.
+static thread_local RECT g_lkElemRect;
+
 static bool LkUiaWordAt(POINT pt, LkHit& hit) {
+    g_lkElemRect = {};
     winrt::com_ptr<IUIAutomation> uia;
     if (FAILED(CoCreateInstance(kLkClsidCUIAutomation, nullptr,
                                 CLSCTX_INPROC_SERVER, kLkIidIUIAutomation,
@@ -2615,19 +2663,56 @@ static bool LkUiaWordAt(POINT pt, LkHit& hit) {
 
     winrt::com_ptr<IUIAutomationTreeWalker> walker;
     uia->get_ControlViewWalker(walker.put());
-    winrt::com_ptr<IUIAutomationTextPattern> tp;
-    for (int i = 0; i < 10 && el; i++) {
-        if (SUCCEEDED(el->GetCurrentPatternAs(kLkTextPatternId, kLkIidTextPattern,
-                                              tp.put_void())) &&
-            tp) {
-            break;
+    RECT imageRect{};
+    const bool onImage = LkUiaImageAt(walker.get(), el.get(), pt, imageRect);
+    {
+        RECT er{};
+        if (SUCCEEDED(el->get_CurrentBoundingRectangle(&er)) && PtInRect(&er, pt)) {
+            int w = er.right - er.left, h = er.bottom - er.top;
+            HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{sizeof(mi)};
+            GetMonitorInfoW(mon, &mi);
+            double screen = double(mi.rcMonitor.right - mi.rcMonitor.left) *
+                            (mi.rcMonitor.bottom - mi.rcMonitor.top);
+            if (w >= 64 && h >= 64 && double(w) * h <= 0.45 * screen) g_lkElemRect = er;
         }
-        tp = nullptr;
-        if (!walker) break;
-        winrt::com_ptr<IUIAutomationElement> parent;
-        if (FAILED(walker->GetParentElement(el.get(), parent.put()))) break;
-        el = parent;
     }
+    // Web pages nest text deeply: climb far enough to reach the document.
+    auto findText = [&](winrt::com_ptr<IUIAutomationElement> e) {
+        winrt::com_ptr<IUIAutomationTextPattern> found;
+        for (int i = 0; i < 40 && e; i++) {
+            if (SUCCEEDED(e->GetCurrentPatternAs(kLkTextPatternId, kLkIidTextPattern,
+                                                 found.put_void())) &&
+                found) {
+                break;
+            }
+            found = nullptr;
+            if (!walker) break;
+            winrt::com_ptr<IUIAutomationElement> parent;
+            if (FAILED(walker->GetParentElement(e.get(), parent.put()))) break;
+            e = parent;
+        }
+        el = e;
+        return found;
+    };
+    winrt::com_ptr<IUIAutomationElement> start = el;
+    winrt::com_ptr<IUIAutomationTextPattern> tp = findText(start);
+    if (!tp && !onImage && LkIsChromium(pt)) {
+        // Chromium builds its accessibility tree on the first UIA request: ask again.
+        Sleep(250);
+        winrt::com_ptr<IUIAutomationElement> again;
+        if (SUCCEEDED(uia->ElementFromPoint(pt, again.put())) && again) {
+            start = again;
+            tp = findText(start);
+        }
+    }
+    auto asImage = [&]() {
+        hit = {};
+        hit.isImage = true;
+        hit.rect = imageRect;
+        return true;
+    };
+    if (!tp && onImage) return asImage();
     if (!tp) {
         BSTR cb = nullptr;
         std::wstring cls;
@@ -2651,7 +2736,7 @@ static bool LkUiaWordAt(POINT pt, LkHit& hit) {
             SAFEARRAY* sa = nullptr;
             RECT rc{};
             if (SUCCEEDED(r->GetBoundingRectangles(&sa)) &&
-                LkRectsContain(sa, pt, 3, &rc)) {
+                LkRectsContain(sa, pt, 14, &rc)) {
                 hit.word = t;
                 hit.rect = rc;
                 hit.fromSelection = true;
@@ -2660,6 +2745,8 @@ static bool LkUiaWordAt(POINT pt, LkHit& hit) {
             }
         }
     }
+
+    if (onImage) return asImage();  // a picture: not the text near it
 
     winrt::com_ptr<IUIAutomationTextRange> r;
     if (FAILED(tp->RangeFromPoint(pt, r.put())) || !r) return false;
@@ -2718,7 +2805,7 @@ static bool LkOcrPick(const lkw::OcrResult& res, float ix, float iy, float k,
     return found;
 }
 
-static bool LkOcrWordAt(POINT pt, LkHit& hit) {
+static bool LkOcrWordAt(POINT pt, LkHit& hit, int* wordsRead = nullptr) {
     RECT vs{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
             0, 0};
     vs.right = vs.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -2777,6 +2864,7 @@ static bool LkOcrWordAt(POINT pt, LkHit& hit) {
                                cap.left, cap.top, hi) &&
                      LkHasDevanagari(hi.word);
         }
+        if (wordsRead) *wordsRead = nEn;
         if (haveHi) {
             hit = hi;
             ok = true;
@@ -3244,6 +3332,116 @@ static bool LkOllamaStart() {
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Pictures: the screen area as a JPEG, described by the vision model
+// ---------------------------------------------------------------------------
+
+static std::string LkBase64(const std::string& in) {
+    static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o;
+    o.reserve((in.size() + 2) / 3 * 4);
+    size_t i = 0;
+    for (; i + 2 < in.size(); i += 3) {
+        uint32_t v = ((uint8_t)in[i] << 16) | ((uint8_t)in[i + 1] << 8) | (uint8_t)in[i + 2];
+        o += k[v >> 18], o += k[(v >> 12) & 63], o += k[(v >> 6) & 63], o += k[v & 63];
+    }
+    if (i < in.size()) {
+        uint32_t v = (uint8_t)in[i] << 16;
+        if (i + 1 < in.size()) v |= (uint8_t)in[i + 1] << 8;
+        o += k[v >> 18], o += k[(v >> 12) & 63];
+        o += i + 1 < in.size() ? k[(v >> 6) & 63] : '=';
+        o += '=';
+    }
+    return o;
+}
+
+// Copies a screen rectangle (physical px), scaled so its longest side is at
+// most `side`, as JPEG bytes.
+static bool LkCaptureJpeg(RECT r, int side, std::string& jpeg) {
+    RECT vs{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), 0, 0};
+    vs.right = vs.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    vs.bottom = vs.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (!IntersectRect(&r, &r, &vs)) return false;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w < 16 || h < 16) return false;
+    double k = std::min(1.0, (double)side / std::max(w, h));
+    int W = std::max(1, (int)std::lround(w * k)), H = std::max(1, (int)std::lround(h * k));
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    bool ok = false;
+    if (dib) {
+        HGDIOBJ old = SelectObject(mem, dib);
+        SetStretchBltMode(mem, HALFTONE);
+        SetBrushOrgEx(mem, 0, 0, nullptr);
+        StretchBlt(mem, 0, 0, W, H, screen, r.left, r.top, w, h, SRCCOPY | CAPTUREBLT);
+        GdiFlush();
+        SelectObject(mem, old);
+        {
+            gp::Bitmap bmp(W, H, W * 4, PixelFormat32bppRGB, (BYTE*)bits);
+            // image/jpeg encoder
+            static const CLSID kJpeg = {0x557cf401, 0x1a04, 0x11d3,
+                                        {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
+            gp::EncoderParameters ep{};
+            ULONG quality = 85;
+            ep.Count = 1;
+            ep.Parameter[0].Guid = {0x1d5be4b5, 0xfa4a, 0x452d,
+                                    {0x9c, 0xdd, 0x5d, 0xb3, 0x51, 0x05, 0xe7, 0xeb}};  // EncoderQuality
+            ep.Parameter[0].Type = gp::EncoderParameterValueTypeLong;
+            ep.Parameter[0].NumberOfValues = 1;
+            ep.Parameter[0].Value = &quality;
+            if (IStream* st = SHCreateMemStream(nullptr, 0)) {
+                if (bmp.Save(st, &kJpeg, &ep) == gp::Ok) {
+                    STATSTG ss{};
+                    LARGE_INTEGER zero{};
+                    if (SUCCEEDED(st->Stat(&ss, STATFLAG_NONAME)) && ss.cbSize.QuadPart > 0 &&
+                        ss.cbSize.QuadPart < 16 * 1024 * 1024 &&
+                        SUCCEEDED(st->Seek(zero, STREAM_SEEK_SET, nullptr))) {
+                        jpeg.resize((size_t)ss.cbSize.QuadPart);
+                        ULONG got = 0;
+                        ok = SUCCEEDED(st->Read(jpeg.data(), (ULONG)jpeg.size(), &got)) &&
+                             got == jpeg.size();
+                    }
+                }
+                st->Release();
+            }
+        }
+        DeleteObject(dib);
+    }
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    if (!ok) jpeg.clear();
+    return ok;
+}
+
+// The area around the pointer when no app says where the picture is: up to
+// 640 x 480 px, inside the window under the pointer.
+static RECT LkAreaAround(POINT pt) {
+    RECT r{pt.x - 320, pt.y - 240, pt.x + 320, pt.y + 240};
+    if (HWND w = WindowFromPoint(pt)) {
+        HWND root = GetAncestor(w, GA_ROOT);
+        RECT wr{};
+        if (root && SUCCEEDED(DwmGetWindowAttribute(root, DWMWA_EXTENDED_FRAME_BOUNDS, &wr,
+                                                    sizeof(wr))) &&
+            !IsRectEmpty(&wr)) {
+            // Keep the size: slide the area inside the window where it can.
+            if (r.left < wr.left) OffsetRect(&r, wr.left - r.left, 0);
+            if (r.right > wr.right) OffsetRect(&r, wr.right - r.right, 0);
+            if (r.top < wr.top) OffsetRect(&r, 0, wr.top - r.top);
+            if (r.bottom > wr.bottom) OffsetRect(&r, 0, wr.bottom - r.bottom);
+            IntersectRect(&r, &r, &wr);
+        }
+    }
+    return r;
+}
+
 // What the model said. Word: note ("in this sentence"). Native: meaning and
 // note. Phrase: translation (empty when the text is already English) and meaning.
 struct LkAnswer {
@@ -3265,10 +3463,15 @@ static std::wstring LkFold(const std::wstring& s) {
 
 // One model call per lookup. Native and Phrase ask for a small JSON object
 // (ollama's "format":"json" keeps a 1.7B model to it).
-static bool LkOllamaAsk(LkMode mode, const std::wstring& word, const std::wstring& context,
+static bool LkOllamaStream(UINT gen, const std::string& body, std::wstring& text);
+
+static bool LkOllamaAsk(UINT gen, LkMode mode, const std::wstring& word, const std::wstring& context,
                         LkAnswer& ans) {
     std::wstring prompt;
-    bool json = mode != LkMode::Word;
+    // English (Latin-script) sentences are explained in plain text, which streams;
+    // other scripts still get a JSON translation + meaning.
+    const bool plainPhrase = mode == LkMode::Phrase && !LkHasNonLatin(word);
+    bool json = mode != LkMode::Word && !plainPhrase;
     int predict = 110;
     if (mode == LkMode::Word) {
         if (LkHasContext(word, context)) {
@@ -3291,17 +3494,42 @@ static bool LkOllamaAsk(LkMode mode, const std::wstring& word, const std::wstrin
                      L"meaning, a few words>\"}";
             predict = 60;
         }
+    } else if (plainPhrase) {
+        prompt = L"Text: \"" + word + L"\"\n";
+        if (LkHasContext(word, context) && context.size() > word.size() + 20) {
+            prompt += L"It comes from this passage: \"" + context + L"\"\n";
+        }
+        prompt += L"In two to four short sentences of plain English, explain what this text says and "
+                  L"means, including any idiom, jargon or hard word in it. If it is not English, start "
+                  L"with its English translation. No preamble.";
+        predict = std::clamp(160 + (int)word.size(), 160, 520);
     } else {
-        prompt = L"Text: \"" + word +
-                 L"\"\nReply with JSON only: {\"translation\": \"<the English translation of the "
-                 L"text>\", \"meaning\": \"<one short sentence on what it means>\"}";
-        predict = std::clamp(80 + (int)word.size(), 80, 420);
+        prompt = L"Text: \"" + word + L"\"\n";
+        if (LkHasContext(word, context) && context.size() > word.size() + 20) {
+            prompt += L"It comes from this passage: \"" + context + L"\"\n";
+        }
+        prompt += L"Reply with JSON only: {\"translation\": \"<the English translation of the "
+                  L"text, or the text itself if it is already English>\", \"meaning\": \"<two to "
+                  L"four short sentences in plain English: what the text says and means, and any "
+                  L"idiom, jargon or hard word in it>\"}";
+        predict = std::clamp(160 + (int)word.size(), 160, 520);
     }
     std::string body = std::string("{\"model\":\"") + kLookupModel + "\",\"prompt\":\"" +
-                       LkJsonEscape(prompt) + "\",\"stream\":false,\"think\":false,\"keep_alive\":0," +
+                       LkJsonEscape(prompt) + "\",\"stream\":" + (json ? "false" : "true") +
+                       ",\"think\":false,\"keep_alive\":" + kLookupKeepAlive + "," +
                        (json ? "\"format\":\"json\"," : "") +
                        "\"options\":{\"num_thread\":8,\"num_predict\":" + std::to_string(predict) +
                        ",\"temperature\":0.3}}";
+    if (!json) {
+        std::wstring text;
+        if (!LkOllamaStream(gen, body, text)) return false;
+        if (plainPhrase) {
+            ans.meaning = text;
+        } else {
+            ans.note = text;
+        }
+        return !text.empty();
+    }
     std::string out;
     std::wstring answer;
     DWORD st = 0;
@@ -3340,7 +3568,7 @@ static bool LkOllamaAsk(LkMode mode, const std::wstring& word, const std::wstrin
 // Workers
 // ---------------------------------------------------------------------------
 
-enum class LkKind { NotFound, Word, Dict, Wiki, AiStatus, Ai };
+enum class LkKind { NotFound, Word, Dict, Wiki, AiStatus, AiPartial, Ai, ChatPartial, ChatDone };
 
 struct LkMsg {
     UINT gen = 0;
@@ -3368,6 +3596,8 @@ struct LkJob {
     std::wstring word, context;
     HMODULE self = nullptr;
     LkMode mode = LkMode::Word;
+    std::string jpeg;  // Image
+    std::string body;  // chat: the /api/chat request
 };
 
 static bool LkStartThread(LPTHREAD_START_ROUTINE fn, LkJob* job) {
@@ -3403,7 +3633,7 @@ static void LkRunAi(const LkJob& job) {
     if (!LkCurrent(job.gen)) return;
     LkAnswer ans;
     auto* m = new LkMsg{job.gen, LkKind::Ai};
-    m->ok = LkOllamaAsk(job.mode, job.word, job.context, ans);
+    m->ok = LkOllamaAsk(job.gen, job.mode, job.word, job.context, ans);
     if (m->ok) {
         m->a = ans.note;
         m->b = ans.meaning;
@@ -3415,6 +3645,150 @@ static void LkRunAi(const LkJob& job) {
     LkPost(m);
 }
 
+// Streams the vision model's description, posting the text so far as it grows.
+// Closing the popover (a new generation) drops the connection, which stops ollama.
+static bool LkOllamaDescribe(const LkJob& job, const std::string& jpeg, std::wstring& text);
+
+static void LkRunVision(const LkJob& job, const std::string& jpeg) {
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    } catch (...) {
+    }
+    if (!LkOllamaUp()) {
+        auto* m = new LkMsg{job.gen, LkKind::AiStatus};
+        m->a = L"Starting the local model\x2026";
+        LkPost(m);
+        if (!LkOllamaStart()) {
+            auto* f = new LkMsg{job.gen, LkKind::Ai};
+            f->a = L"Couldn't start the local model.";
+            LkPost(f);
+            return;
+        }
+    }
+    if (!LkCurrent(job.gen)) return;
+    std::wstring text;
+    bool ok = LkOllamaDescribe(job, jpeg, text);
+    if (!LkCurrent(job.gen)) return;
+    auto* m = new LkMsg{job.gen, LkKind::Ai};
+    m->ok = ok && !text.empty();
+    m->a = m->ok ? text : std::wstring(L"The local model didn't answer.");
+    if (!m->ok) LkLog(L"lookup %u: the vision model didn't answer", job.gen);
+    LkPost(m);
+}
+
+static bool LkOllamaStream(UINT gen, const std::string& body, std::wstring& text);
+
+static bool LkOllamaDescribe(const LkJob& job, const std::string& jpeg, std::wstring& text) {
+    std::wstring prompt =
+        L"Describe what this picture shows in two or three short sentences, in plain English. "
+        L"If it contains important text, quote it. No preamble.";
+    std::string body = std::string("{\"model\":\"") + kLookupVisionModel + "\",\"prompt\":\"" +
+                       LkJsonEscape(prompt) + "\",\"images\":[\"" + LkBase64(jpeg) +
+                       "\"],\"stream\":true,\"think\":false,\"keep_alive\":" + kLookupKeepAlive + ","
+                       "\"options\":{\"num_thread\":8,\"num_ctx\":4096,\"num_predict\":140,"
+                       "\"temperature\":0.3}}";
+    return LkOllamaStream(job.gen, body, text);
+}
+
+// POSTs a streaming /api/generate and posts the text so far (LkKind::AiPartial) as
+// it grows. A newer generation (popover closed or a new tap) drops the connection,
+// which stops ollama.
+static bool LkOllamaStreamAt(UINT gen, const wchar_t* path, const char* key, LkKind kind,
+                             const std::string& body, std::wstring& text) {
+    HINTERNET ses = WinHttpOpen(L"WindowsLookup/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return false;
+    // Loading the model and reading the picture take ~20 s on this CPU before the first word.
+    WinHttpSetTimeouts(ses, 2000, 5000, 30000, 120000);
+    HINTERNET con = WinHttpConnect(ses, L"127.0.0.1", 11434, 0);
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"POST", path, nullptr,
+                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0)
+                        : nullptr;
+    bool ok = false;
+    if (req && WinHttpSendRequest(req, L"Content-Type: application/json\r\n", (DWORD)-1L,
+                                  (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0) &&
+        WinHttpReceiveResponse(req, nullptr)) {
+        DWORD status = 0, sz = sizeof(status);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+        ok = status == 200;
+        std::string buf;
+        std::wstring all;
+        ULONGLONG lastPost = 0;
+        bool done = false;
+        while (ok && !done && LkCurrent(gen)) {
+            DWORD avail = 0;
+            if (!WinHttpQueryDataAvailable(req, &avail) || !avail) break;
+            size_t at = buf.size();
+            buf.resize(at + avail);
+            DWORD got = 0;
+            if (!WinHttpReadData(req, buf.data() + at, avail, &got)) {
+                ok = false;
+                break;
+            }
+            buf.resize(at + got);
+            size_t nl;
+            bool grew = false;
+            while ((nl = buf.find('\n')) != std::string::npos) {
+                std::string line = buf.substr(0, nl);
+                buf.erase(0, nl + 1);
+                std::wstring piece;
+                if (LkJsonStr(line, key, piece) && !piece.empty()) {
+                    all += piece;
+                    grew = true;
+                }
+                if (line.find("\"done\":true") != std::string::npos) done = true;
+            }
+            ULONGLONG now = GetTickCount64();
+            if (grew && now - lastPost >= 80 && LkCurrent(gen)) {
+                lastPost = now;
+                auto* m = new LkMsg{gen, kind};
+                m->a = LkCollapseSpace(all);
+                LkPost(m);
+            }
+        }
+        text = LkCollapseSpace(all);
+        ok = ok && !text.empty();
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    return ok;
+}
+
+static bool LkOllamaStream(UINT gen, const std::string& body, std::wstring& text) {
+    return LkOllamaStreamAt(gen, L"/api/generate", "response", LkKind::AiPartial, body, text);
+}
+
+// One follow-up question (job->body is the whole conversation), streamed as ChatPartial.
+static DWORD WINAPI LkChatThread(LPVOID p) {
+    auto* job = static_cast<LkJob*>(p);
+    HMODULE self = job->self;
+    std::wstring text;
+    bool ok = false;
+    if (LkCurrent(job->gen) && (LkOllamaUp() || LkOllamaStart())) {
+        ok = LkOllamaStreamAt(job->gen, L"/api/chat", "content", LkKind::ChatPartial, job->body,
+                              text);
+    }
+    if (LkCurrent(job->gen)) {
+        auto* m = new LkMsg{job->gen, LkKind::ChatDone};
+        m->ok = ok && !text.empty();
+        m->a = text;
+        if (!m->ok) LkLog(L"lookup %u: no answer to the follow-up", job->gen);
+        LkPost(m);
+    }
+    delete job;
+    FreeLibraryAndExitThread(self, 0);
+}
+
+static DWORD WINAPI LkVisionThread(LPVOID p) {
+    auto* job = static_cast<LkJob*>(p);
+    HMODULE self = job->self;
+    LkRunVision(*job, job->jpeg);
+    delete job;
+    FreeLibraryAndExitThread(self, 0);
+}
+
 static DWORD WINAPI LkAiThread(LPVOID p) {
     auto* job = static_cast<LkJob*>(p);
     HMODULE self = job->self;
@@ -3423,7 +3797,23 @@ static DWORD WINAPI LkAiThread(LPVOID p) {
     FreeLibraryAndExitThread(self, 0);
 }
 
+// Loads the text model (an empty prompt only loads it), starting ollama first if needed.
+static DWORD WINAPI LkWarmThread(LPVOID p) {
+    auto* job = static_cast<LkJob*>(p);
+    HMODULE self = job->self;
+    if (LkOllamaUp() || LkOllamaStart()) {
+        std::string body = std::string("{\"model\":\"") + kLookupModel +
+                           "\",\"keep_alive\":" + kLookupKeepAlive + "}";
+        std::string out;
+        DWORD st = 0;
+        LkHttp(L"127.0.0.1", 11434, false, L"POST", L"/api/generate", body, 30000, out, st);
+    }
+    delete job;
+    FreeLibraryAndExitThread(self, 0);
+}
+
 static void LkRunLookup(const LkJob& job) {
+    LkStartThread(LkWarmThread, new LkJob{job.gen, job.pt});
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
     } catch (...) {
@@ -3438,17 +3828,53 @@ static void LkRunLookup(const LkJob& job) {
     } catch (...) {
         ok = false;
     }
+    int ocrWords = -1;
     if (!ok && LkCurrent(job.gen)) {
         std::wstring uiaWhy = g_lkWhy;
         hit = {};
         via = L"OCR";
-        ok = LkOcrWordAt(job.pt, hit);
+        ok = LkOcrWordAt(job.pt, hit, &ocrWords);
         if (!ok && !uiaWhy.empty()) {
             std::wstring both = uiaWhy + (g_lkWhy[0] ? L"; " : L"") + g_lkWhy;
             LkWhy(L"%s", both.c_str());
         }
     }
     if (!LkCurrent(job.gen)) return;  // superseded by a newer tap
+    // No word, and next to no text around the pointer: most likely a picture.
+    if (!ok && (!IsRectEmpty(&g_lkElemRect) || (ocrWords >= 0 && ocrWords <= 3))) {
+        hit = {};
+        hit.isImage = true;
+        if (!IsRectEmpty(&g_lkElemRect)) {
+            hit.rect = g_lkElemRect;
+            via = L"element";
+        } else {
+            hit.rect = LkAreaAround(job.pt);
+            via = L"area";
+        }
+        ok = true;
+    }
+    if (ok && hit.isImage) {
+        std::string jpeg;
+        if (!LkCaptureJpeg(hit.rect, kLookupImageSide, jpeg)) {
+            LkLog(L"lookup %u: picture capture failed", job.gen);
+            LkPost(new LkMsg{job.gen, LkKind::NotFound});
+            return;
+        }
+        LkLog(L"lookup %u: picture %dx%d via %s (%u bytes)", job.gen,
+              (int)(hit.rect.right - hit.rect.left), (int)(hit.rect.bottom - hit.rect.top), via,
+              (unsigned)jpeg.size());
+        auto* wm = new LkMsg{job.gen, LkKind::Word};
+        wm->a = L"Picture";
+        wm->rect = hit.rect;
+        wm->mode = LkMode::Image;
+        wm->bytes = jpeg;
+        LkPost(wm);
+        auto* vj = new LkJob{job.gen, job.pt};
+        vj->mode = LkMode::Image;
+        vj->jpeg = std::move(jpeg);
+        LkStartThread(LkVisionThread, vj);
+        return;
+    }
     if (!ok || hit.word.empty()) {
         LkLog(L"lookup %u: no word (%s)", job.gen, g_lkWhy[0] ? g_lkWhy : L"nothing readable");
         LkPost(new LkMsg{job.gen, LkKind::NotFound});
@@ -3505,6 +3931,11 @@ static DWORD WINAPI LkLookupThread(LPVOID p) {
 
 enum class LkState { Pending, None, Done };
 
+struct LkTurn {
+    bool user = false;
+    std::wstring text;
+};
+
 static struct {
     UINT gen = 0;
     std::wstring word, context;
@@ -3516,11 +3947,18 @@ static struct {
     LkState wiki = LkState::Pending;
     std::wstring wikiTitle, wikiText, wikiUrl;
     std::unique_ptr<gp::Bitmap> thumb;
+    std::unique_ptr<gp::Bitmap> picture;  // Image: the captured picture
     LkState ai = LkState::Pending;
     std::wstring aiText = L"Thinking\x2026";   // status, then the note ("in this sentence")
     std::wstring aiMeaning, aiTranslation;     // Native and Phrase answers
     LkMode mode = LkMode::Word;
     RECT wikiHit{};  // window-local
+    // Follow-up chat, offered once the first answer is in.
+    bool chatReady = false, chatBusy = false, typing = false;
+    std::vector<LkTurn> chat;
+    std::wstring input;
+    std::string jpeg;  // Image: sent again with each follow-up
+    RECT inputHit{};   // window-local
 } g_pop;
 
 static HWND g_popHwnd = nullptr;
@@ -3580,6 +4018,11 @@ static bool g_lkShown = false, g_lkClosing = false, g_lkAnim = false, g_lkRunnin
 static double g_lkLast = 0;
 
 static void LkHideNow() {
+    g_pop.typing = false;
+    if (g_popHwnd) {
+        LONG_PTR ex = GetWindowLongPtrW(g_popHwnd, GWL_EXSTYLE);
+        if (!(ex & WS_EX_NOACTIVATE)) SetWindowLongPtrW(g_popHwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+    }
     g_lkClosing = g_lkAnim = g_lkRunning = false;
     g_lkShown = false;
     g_lkAlpha = 0;
@@ -3617,8 +4060,9 @@ static void LookupClose(const wchar_t* why = L"", bool now = false) {
     g_pop.senses.clear();
 }
 
-static void CALLBACK LkForegroundProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD,
+static void CALLBACK LkForegroundProc(HWINEVENTHOOK, DWORD, HWND fg, LONG, LONG, DWORD,
                                       DWORD) {
+    if (fg && fg == g_popHwnd) return;  // typing a follow-up
     if (g_lookupVisible && GetTickCount64() - g_popShownAt > 200) {
         LookupClose(L"app switch");
     }
@@ -3666,8 +4110,8 @@ static const LkLevel kLkLevels[] = {
     {1, 2, 3, 4, false, false},
 };
 
-// Cards: 0 dictionary, 1 Wikipedia, 2 and 3 the local model.
-static float g_lkCardTop[4], g_lkCardBottom[4];  // from the measuring pass
+// Cards: 0 dictionary, 1 Wikipedia, 2 and 3 the local model, 4 the follow-up chat.
+static float g_lkCardTop[6], g_lkCardBottom[6];  // from the measuring pass
 
 // Lays the popover out, and draws it when `draw`. Returns the content height.
 static float LkLayout(gp::Graphics& g, bool draw, float W, float H, int level) {
@@ -3725,6 +4169,97 @@ static float LkLayout(gp::Graphics& g, bool draw, float W, float H, int level) {
         y += text(t, LkFont(t, 11 * s, gp::FontStyleRegular, true), kLkMuted, x0, cw, 1) +
              6 * s;
     };
+
+    // The follow-up chat: the turns so far in one card, then the question field.
+    auto chatSection = [&]() {
+        g_pop.inputHit = {};
+        if (!g_pop.chatReady) return;
+        static const int kReplyLines[] = {12, 8, 6};
+        size_t from = g_pop.chat.size() > 6 ? g_pop.chat.size() - 6 : 0;
+        if (from < g_pop.chat.size()) {
+            cardBegin(4);
+            for (size_t i = from; i < g_pop.chat.size(); i++) {
+                const LkTurn& t = g_pop.chat[i];
+                if (i > from) y += 8 * s;
+                if (t.user) {
+                    y += text(t.text, LkFont(t.text, 13 * s, gp::FontStyleRegular, true), kLkMuted,
+                              x0, cw, 3);
+                } else {
+                    const bool waiting = t.text.empty();
+                    std::wstring r = waiting ? std::wstring(L"Thinking\x2026") : t.text;
+                    y += text(r, LkFont(r, 13.5f * s, gp::FontStyleRegular),
+                              waiting ? kLkMuted : kLkFg, x0, cw, kReplyLines[level]);
+                }
+            }
+            cardEnd(4);
+        }
+        y += 8 * s;
+        const float ipad = 9 * s;
+        const bool empty = g_pop.input.empty();
+        std::wstring shown = g_pop.typing ? g_pop.input + L"|"
+                             : empty      ? std::wstring(L"Ask a follow-up\x2026")
+                                          : g_pop.input;
+        gp::Font* f = LkFont(shown, 13.5f * s, gp::FontStyleRegular);
+        const float lh = f->GetHeight(&g);
+        auto measure = [&](const std::wstring& t) {
+            gp::RectF lay(0, 0, cw, 100000.f), box;
+            g.MeasureString(t.c_str(), (INT)t.size(), f, lay, &fmt, &box);
+            return box.Height;
+        };
+        // A long question keeps its end (where the caret is) in view: at most three lines.
+        for (int guard = 0; guard < 400 && shown.size() > 12 && measure(shown) > lh * 3 + 1; guard++) {
+            shown = L"\x2026" + shown.substr(std::min<size_t>(shown.size(), 7));
+        }
+        const float th = std::clamp(measure(shown), lh, lh * 3);
+        const float ph = std::round(th + 2 * ipad);
+        gp::RectF pill(std::round(outer), std::round(y), std::round(W - 2 * outer), ph);
+        if (draw) {
+            gp::GraphicsPath path;
+            AddRoundRect(path, pill, std::round(std::min(ph / 2, 17 * s)));
+            gp::SolidBrush tile(kLkTile);
+            g.FillPath(&tile, &path);
+            gp::Pen pen(g_pop.typing ? gp::Color(90, 255, 255, 255) : kLkHairline, 1);
+            g.DrawPath(&pen, &path);
+            gp::SolidBrush br(g_pop.typing || !empty ? kLkFg : kLkFaint);
+            gp::RectF dr(x0, std::round(y + ipad), cw, th + 1);
+            g.DrawString(shown.c_str(), (INT)shown.size(), f, dr, &fmt, &br);
+        }
+        delete f;
+        g_pop.inputHit = {(LONG)pill.X, (LONG)pill.Y, (LONG)(pill.X + pill.Width),
+                          (LONG)(pill.Y + pill.Height)};
+        y += ph;
+    };
+
+    // A picture: the picture itself, then what the vision model sees in it.
+    if (g_pop.mode == LkMode::Image) {
+        y += 2 * s;
+        if (g_pop.picture) {
+            float pw = (float)g_pop.picture->GetWidth(), ph = (float)g_pop.picture->GetHeight();
+            float maxW = W - 2 * outer, maxH = 200 * s;
+            float k = std::min(maxW / pw, maxH / ph);
+            float dw = std::round(pw * k), dh = std::round(ph * k);
+            gp::RectF r(std::round((W - dw) / 2), std::round(y), dw, dh);
+            if (draw) {
+                gp::GraphicsPath path;
+                AddRoundRect(path, r, std::round(10 * s));
+                gp::TextureBrush tb(g_pop.picture.get());
+                gp::Matrix m;
+                m.Translate(r.X, r.Y);
+                m.Scale(dw / pw, dh / ph);
+                tb.SetTransform(&m);
+                g.FillPath(&tb, &path);
+            }
+            y += dh;
+        }
+        cardBegin(2);
+        label(L"What it shows \x00B7 local model");
+        const std::wstring& t = g_pop.aiText;
+        y += text(t, LkFont(t, 13.5f * s, gp::FontStyleRegular),
+                  g_pop.ai == LkState::Pending ? kLkMuted : kLkFg, x0, cw, L.aiLines + 4);
+        cardEnd(2);
+        chatSection();
+        return y + outer;
+    }
 
     // Header: the word, on the surface itself (a phrase smaller, on more lines).
     const bool phrase = g_pop.mode == LkMode::Phrase;
@@ -3838,7 +4373,7 @@ static float LkLayout(gp::Graphics& g, bool draw, float W, float H, int level) {
     if (g_pop.ai != LkState::Done) {
         const wchar_t* lbl = g_pop.mode == LkMode::Word     ? kNoteLabel
                              : g_pop.mode == LkMode::Native ? L"Meaning \x00B7 local model"
-                                                            : L"Translation \x00B7 local model";
+                                                            : L"Explanation \x00B7 local model";
         aiCard(2, lbl, g_pop.aiText, false, L.aiLines);
     } else if (g_pop.mode == LkMode::Word) {
         aiCard(2, kNoteLabel, g_pop.aiText, true, L.aiLines);
@@ -3857,9 +4392,10 @@ static float LkLayout(gp::Graphics& g, bool draw, float W, float H, int level) {
                    L.aiLines * 2);
         }
         if (!g_pop.aiMeaning.empty()) {
-            aiCard(i++, L"Meaning \x00B7 local model", g_pop.aiMeaning, true, L.aiLines);
+            aiCard(i++, L"Explanation \x00B7 local model", g_pop.aiMeaning, true, L.aiLines * 2);
         }
     }
+    chatSection();
 
     return y + outer;
 }
@@ -3948,17 +4484,165 @@ static void LkOpenArticle(const std::wstring& url, RECT pop, float scale) {
     ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+static void LkRender(bool firstShow);
+
+// The whole conversation as an /api/chat request: what was looked up and the first
+// answer, then the follow-ups.
+static std::string LkChatBody() {
+    const bool img = g_pop.mode == LkMode::Image;
+    const bool ctx = LkHasContext(g_pop.word, g_pop.context);
+    std::wstring first;
+    if (img) {
+        first = L"Here is a picture from my screen. What does it show?";
+    } else if (g_pop.mode == LkMode::Word) {
+        first = L"What does \"" + g_pop.word + L"\" mean";
+        if (ctx) first += L" in this sentence: \"" + g_pop.context + L"\"";
+        first += L"?";
+    } else {
+        first = L"Explain this text: \"" + g_pop.word + L"\"";
+        if (ctx && g_pop.context.size() > g_pop.word.size() + 20) {
+            first += L"\nIt comes from this passage: \"" + g_pop.context + L"\"";
+        }
+    }
+    std::wstring answer;
+    if (g_pop.mode == LkMode::Word) {
+        int n = 0;
+        for (const auto& sn : g_pop.senses) {
+            if (n++ >= 3) break;
+            answer += L"Dictionary (" + sn.pos + L"): " + sn.def + L"\n";
+        }
+    }
+    for (const std::wstring* t : {&g_pop.aiTranslation, &g_pop.aiMeaning, &g_pop.aiText}) {
+        if (t->empty()) continue;
+        if (!answer.empty() && answer.back() != L'\n') answer += L"\n";
+        answer += *t;
+    }
+    const std::wstring sys =
+        L"You are a helpful assistant (Qwen, running locally on this PC). The user looked something "
+        L"up on their screen; the first exchange below shows what. Answer their follow-up questions "
+        L"in plain English, briefly (one to four sentences unless they ask for more). If a question "
+        L"is not about what they looked up, just answer it normally. No preamble.";
+    auto msgJson = [](const char* role, const std::wstring& content) {
+        return std::string("{\"role\":\"") + role + "\",\"content\":\"" + LkJsonEscape(content) +
+               "\"}";
+    };
+    std::string msgs = msgJson("system", sys) + ",";
+    std::string u = msgJson("user", first);
+    if (img && !g_pop.jpeg.empty()) {
+        u.pop_back();
+        u += ",\"images\":[\"" + LkBase64(g_pop.jpeg) + "\"]}";
+    }
+    msgs += u + "," + msgJson("assistant", answer);
+    for (const LkTurn& t : g_pop.chat) {
+        if (!t.user && t.text.empty()) continue;  // the reply being asked for
+        msgs += "," + msgJson(t.user ? "user" : "assistant", t.text);
+    }
+    return std::string("{\"model\":\"") + kLookupVisionModel +
+           "\",\"messages\":[" + msgs + "],\"stream\":true,\"think\":false,\"keep_alive\":" +
+           kLookupKeepAlive +
+           ",\"options\":{\"num_thread\":8,\"num_ctx\":4096,\"num_predict\":320,"
+           "\"temperature\":0.5}}";
+}
+
+static void LkChatSend() {
+    std::wstring q = LkCollapseSpace(g_pop.input);
+    if (q.empty() || g_pop.chatBusy || !g_lookupVisible) return;
+    g_pop.chat.push_back({true, q});
+    g_pop.chat.push_back({false, L""});
+    g_pop.chatBusy = true;
+    g_pop.input.clear();
+    auto* job = new LkJob{g_pop.gen, g_lookupPt};
+    job->mode = g_pop.mode;
+    job->body = LkChatBody();
+    LkLog(L"lookup %u: follow-up (%u chars)", g_pop.gen, (unsigned)q.size());
+    if (!LkStartThread(LkChatThread, job)) {
+        g_pop.chatBusy = false;
+        g_pop.chat.back().text = L"Couldn't ask the local model.";
+    }
+    LkRender(false);
+}
+
+// The popover is never activated by clicks, except on the question field: then it
+// takes the keyboard until it closes or loses it.
+static void LkStartTyping(HWND h) {
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (ex & WS_EX_NOACTIVATE) SetWindowLongPtrW(h, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
+    SetForegroundWindow(h);
+    SetFocus(h);
+    if (!g_pop.typing) {
+        g_pop.typing = true;
+        LkRender(false);
+    }
+}
+
+static void LkPasteInto(HWND h) {
+    if (!OpenClipboard(h)) return;
+    if (HANDLE d = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto* t = static_cast<const wchar_t*>(GlobalLock(d))) {
+            std::wstring w = t;
+            GlobalUnlock(d);
+            for (auto& c : w) {
+                if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
+            }
+            g_pop.input += w.substr(0, 2000 - std::min<size_t>(2000, g_pop.input.size()));
+        }
+    }
+    CloseClipboard();
+}
+
 static LRESULT CALLBACK LkPopProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-        case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE;
+        case WM_MOUSEACTIVATE: {
+            POINT p;
+            GetCursorPos(&p);
+            ScreenToClient(h, &p);
+            return PtInRect(&g_pop.inputHit, p) || g_pop.typing ? MA_ACTIVATE : MA_NOACTIVATE;
+        }
+        case WM_LBUTTONDOWN: {
+            POINT p{(short)LOWORD(lp), (short)HIWORD(lp)};
+            if (g_lookupVisible && !g_lkClosing && PtInRect(&g_pop.inputHit, p)) LkStartTyping(h);
+            return 0;
+        }
+        case WM_KILLFOCUS:
+            if (g_pop.typing) {
+                g_pop.typing = false;
+                if (g_lookupVisible && !g_lkClosing) LkRender(false);
+            }
+            return 0;
+        case WM_CHAR: {
+            if (!g_pop.typing || !g_lookupVisible || g_lkClosing) return 0;
+            wchar_t c = (wchar_t)wp;
+            if (c == L'\r') {
+                LkChatSend();
+                return 0;
+            }
+            if (c == 27) {
+                LookupClose(L"esc");
+                return 0;
+            }
+            if (c == 8) {
+                if (!g_pop.input.empty()) g_pop.input.pop_back();
+            } else if (c == 0x7F) {  // Ctrl+Backspace: the last word
+                while (!g_pop.input.empty() && g_pop.input.back() == L' ') g_pop.input.pop_back();
+                while (!g_pop.input.empty() && g_pop.input.back() != L' ') g_pop.input.pop_back();
+            } else if (c == 0x16) {  // Ctrl+V
+                LkPasteInto(h);
+            } else if (c >= 32 && g_pop.input.size() < 2000) {
+                g_pop.input += c;
+            } else {
+                return 0;
+            }
+            LkRender(false);
+            return 0;
+        }
         case WM_NCHITTEST:
             return HTCLIENT;
         case WM_SETCURSOR: {
             POINT p;
             GetCursorPos(&p);
             ScreenToClient(h, &p);
-            SetCursor(LoadCursorW(nullptr, PtInRect(&g_pop.wikiHit, p) && !g_pop.wikiUrl.empty()
+            SetCursor(LoadCursorW(nullptr, PtInRect(&g_pop.inputHit, p) ? IDC_IBEAM
+                                           : PtInRect(&g_pop.wikiHit, p) && !g_pop.wikiUrl.empty()
                                                ? IDC_HAND
                                                : IDC_ARROW));
             return TRUE;
@@ -4214,6 +4898,29 @@ static std::unique_ptr<gp::Bitmap> LkDecodeThumb(const std::string& bytes, int p
     return out;
 }
 
+// The captured picture at its own aspect, at most `maxW` x `maxH` px.
+static std::unique_ptr<gp::Bitmap> LkDecodeFit(const std::string& bytes, int maxW, int maxH) {
+    if (bytes.empty()) return nullptr;
+    IStream* st = SHCreateMemStream((const BYTE*)bytes.data(), (UINT)bytes.size());
+    if (!st) return nullptr;
+    std::unique_ptr<gp::Bitmap> out;
+    {
+        gp::Bitmap src(st);
+        if (src.GetLastStatus() == gp::Ok && src.GetWidth() && src.GetHeight()) {
+            float sw = (float)src.GetWidth(), sh = (float)src.GetHeight();
+            float k = std::min({1.f, maxW / sw, maxH / sh});
+            int w = std::max(1, (int)std::lround(sw * k)), h = std::max(1, (int)std::lround(sh * k));
+            out = std::make_unique<gp::Bitmap>(w, h, PixelFormat32bppPARGB);
+            gp::Graphics g(out.get());
+            g.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(gp::PixelOffsetModeHighQuality);
+            g.DrawImage(&src, gp::RectF(0, 0, (float)w, (float)h), 0, 0, sw, sh, gp::UnitPixel);
+        }
+    }
+    st->Release();
+    return out;
+}
+
 static void OnLookupResult(LkMsg* m) {
     std::unique_ptr<LkMsg> own(m);
     if (m->gen != g_lookupGen) return;
@@ -4241,7 +4948,20 @@ static void OnLookupResult(LkMsg* m) {
             g_pop.aiMeaning.clear();
             g_pop.aiTranslation.clear();
             g_pop.mode = m->mode;
+            g_pop.chatReady = g_pop.chatBusy = g_pop.typing = false;
+            g_pop.chat.clear();
+            g_pop.input.clear();
+            g_pop.jpeg = m->mode == LkMode::Image ? m->bytes : std::string();
+            g_pop.inputHit = {};
             if (g_pop.mode == LkMode::Phrase) g_pop.wiki = LkState::None;  // not looked up
+            g_pop.picture.reset();
+            if (g_pop.mode == LkMode::Image) {
+                g_pop.wiki = LkState::None;
+                g_pop.dict = LkState::None;
+                g_pop.aiText = L"Looking at the picture\x2026";
+                g_pop.picture = LkDecodeFit(m->bytes, (int)std::lround(352 * g_pop.scale),
+                                            (int)std::lround(200 * g_pop.scale));
+            }
             LkRender(true);
             g_popShownAt = GetTickCount64();
             if (!g_lookupVisible) {
@@ -4273,11 +4993,29 @@ static void OnLookupResult(LkMsg* m) {
         case LkKind::AiStatus:
             if (g_pop.ai == LkState::Pending) g_pop.aiText = m->a;
             break;
+        case LkKind::AiPartial:  // the model's text so far
+            g_pop.ai = LkState::Done;
+            if (g_pop.mode == LkMode::Phrase) {
+                g_pop.aiMeaning = m->a;
+            } else {
+                g_pop.aiText = m->a;
+            }
+            break;
         case LkKind::Ai:
             g_pop.ai = m->ok ? LkState::Done : LkState::None;
             g_pop.aiText = m->a;
             g_pop.aiMeaning = m->b;
             g_pop.aiTranslation = m->c;
+            g_pop.chatReady = m->ok;
+            break;
+        case LkKind::ChatPartial:
+            if (!g_pop.chat.empty() && !g_pop.chat.back().user) g_pop.chat.back().text = m->a;
+            break;
+        case LkKind::ChatDone:
+            g_pop.chatBusy = false;
+            if (!g_pop.chat.empty() && !g_pop.chat.back().user) {
+                g_pop.chat.back().text = m->ok ? m->a : std::wstring(L"The local model didn't answer.");
+            }
             break;
     }
     if (g_lookupVisible) LkRender(false);
@@ -4350,6 +5088,9 @@ static void LookupShutdownUi() {
     }
     UnregisterClassW(kLookupClassName, g_hInst);
     g_pop.thumb.reset();
+    g_pop.picture.reset();
+    g_pop.jpeg.clear();
+    g_pop.chat.clear();
     LkWnClose();
 }
 
