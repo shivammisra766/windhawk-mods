@@ -1,3 +1,5 @@
+# PREREQUISITE: run widen-start-for-phone.ps1 first (elevated). It widens Start's frame to 1416 so the panel has its
+# own right column; without it the panel stays hidden.
 # Round PH: installs local@start-phone 1.0 (serial 900200) for StartMenuExperienceHost.exe and DISABLES the spike
 # local@start-phone-spike. NOT RUN by the agent that wrote it. Run elevated. No Explorer/Start host kill: Windhawk
 # loads the new DLL on the LibraryFileName change (or the next time the Start host starts).
@@ -33,8 +35,7 @@ try {
     Copy-Item "$s\build\64\$dll" "C:\ProgramData\Windhawk\Engine\Mods\64\$dll" -Force
     Copy-Item "$s\$id.wh.cpp" "C:\ProgramData\Windhawk\ModsSource\$id.wh.cpp" -Force
     New-Item "$key\Settings" -Force | Out-Null
-    Set-ItemProperty "$key\Settings" -Name placement -Value 'auto' -Type String
-    foreach ($kv in @(@('panelWidth',356),@('panelGap',8),@('maxNotifs',5),@('showApps',1),@('maxApps',24),@('refreshSec',3))) {
+    foreach ($kv in @(@('panelWidth',360),@('panelGap',8),@('maxNotifs',5),@('showApps',1),@('maxApps',24),@('refreshSec',3))) {
       Set-ItemProperty "$key\Settings" -Name $kv[0] -Value $kv[1] -Type DWord
     }
     Set-ItemProperty $key -Name Include -Value 'StartMenuExperienceHost.exe' -Type String

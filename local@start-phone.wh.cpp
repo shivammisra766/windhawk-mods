@@ -11,21 +11,14 @@
 
 // ==WindhawkModSettings==
 /*
-- placement: auto
-  $name: Where the panel sits
-  $description: >-
-    auto = beside Start (right, then left) when the host window has room there, otherwise over the left (pinned)
-    column. The panel never covers the All apps list in the side-by-side layout. right / left force one side
-    (it may be clipped if Start's host window has no room), pinned always uses the left column.
-  $options:
-  - auto: Automatic
-  - right: Right of Start
-  - left: Left of Start
-  - pinned: Over the pinned column
-- panelWidth: 356
+- panelWidth: 360
   $name: Panel width (DIP, 280 to 520)
+  $description: >-
+    The panel sits in a dedicated column to the right of Start's main menu (Grid#MainMenu). Run
+    widen-start-for-phone.ps1 first so the Start frame is wide enough (main menu width + panel width + 2 x gap);
+    if it is not, the panel is not shown.
 - panelGap: 8
-  $name: Gap between Start and the panel (DIP, 0 to 40)
+  $name: Gap / margin around the panel in the column (DIP, 0 to 40)
 - maxNotifs: 5
   $name: Notifications shown (0 to 8)
 - showApps: true
@@ -43,11 +36,11 @@
 // nothing in Explorer, no SendMessage inside a hook. We only Append our own Grid#WhPhonePanel as the LAST child of
 // Grid#AnimationRoot and RemoveAt it on unload. Nothing system is collapsed, moved, restyled or reparented.
 //
-// Placement (the spike overlapped the right edge, which is the All apps column in this machine's side-by-side
-// layout: Grid#SideBySidePinnedWrapper = 620* pinned | 380* All apps, FrameRoot 1040 wide): the panel is OUR own
-// element and is only moved with its own HorizontalAlignment / Margin / RenderTransform. "auto" tries beside the
-// frame (right, then left) and checks with TransformToVisual that it lies inside the enclosing ScrollViewer's
-// viewport; if there is no room it falls back to the left (pinned) column, never the All apps column.
+// Placement (dedicated column, 2026-11-30): the styler widens Start's frame (FrameRoot 1416 = 1040 + a 376 column)
+// and left-aligns Grid#MainMenu (1016), see widen-start-for-phone.ps1. The panel is OUR own element, always placed
+// HorizontalAlignment Right with Width = panelWidth and Margin = panelGap on the right, vertically matching
+// Grid#MainMenu. If Grid#AnimationRoot is not wider than MainMenu by panelWidth + 2 x gap (styler not updated), the
+// panel is hidden (its own Visibility) and that is logged once. No fallback over the pinned apps.
 //
 // Data in : %LOCALAPPDATA%\PCTracker\status\island.json ("phone" object, contract 1), status\phone_actions.json
 //           (results, contract 3), phone_window\apps\apps.json + icons\<sha256(pkg)[:32]>.png (contract 2)
@@ -82,8 +75,7 @@ namespace {
 constexpr wchar_t kPanelName[] = L"WhPhonePanel";
 
 struct Settings {
-    int placement = 0;  // 0 auto, 1 right, 2 left, 3 pinned
-    int panelWidth = 356, panelGap = 8, maxNotifs = 5, showApps = 1, maxApps = 24, refreshSec = 3;
+    int panelWidth = 360, panelGap = 8, maxNotifs = 5, showApps = 1, maxApps = 24, refreshSec = 3;
 } g_set;
 
 HANDLE g_setupThread = nullptr;
@@ -108,14 +100,7 @@ int ClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 void LoadSettings() {
     Settings s;
-    PCWSTR p = Wh_GetStringSetting(L"placement");
-    if (p) {
-        if (!wcscmp(p, L"right")) s.placement = 1;
-        else if (!wcscmp(p, L"left")) s.placement = 2;
-        else if (!wcscmp(p, L"pinned")) s.placement = 3;
-        Wh_FreeStringSetting(p);
-    }
-    s.panelWidth = ClampInt(Wh_GetIntSetting(L"panelWidth") ? Wh_GetIntSetting(L"panelWidth") : 356, 280, 520);
+    s.panelWidth = ClampInt(Wh_GetIntSetting(L"panelWidth") ? Wh_GetIntSetting(L"panelWidth") : 360, 280, 520);
     s.panelGap = ClampInt(Wh_GetIntSetting(L"panelGap"), 0, 40);
     s.maxNotifs = ClampInt(Wh_GetIntSetting(L"maxNotifs"), 0, 8);
     s.showApps = Wh_GetIntSetting(L"showApps") ? 1 : 0;
@@ -480,7 +465,7 @@ Controls::Grid FindPanel(Controls::Grid const& animationRoot) {
 const wchar_t* kPanelXaml = LR"XAML(
 <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-      x:Name="WhPhonePanel" Width="356" HorizontalAlignment="Right" VerticalAlignment="Stretch"
+      x:Name="WhPhonePanel" Width="360" HorizontalAlignment="Right" VerticalAlignment="Stretch"
       Padding="14" CornerRadius="12" Canvas.ZIndex="50"
       Background="#C4000000" BorderBrush="#1AFFFFFF" BorderThickness="1">
   <Grid.RowDefinitions>
@@ -818,74 +803,45 @@ void Refresh(Controls::Grid const& panel) {
 
 // ---------------------------------------------------------------- placement
 
-// The enclosing ScrollViewer (the Start host's own viewport) or null.
-FrameworkElement ViewportOf(FrameworkElement const& from) {
-    FrameworkElement cur = from;
-    for (int i = 0; i < 16 && cur; i++) {
-        auto parent = Media::VisualTreeHelper::GetParent(cur).try_as<FrameworkElement>();
-        if (!parent) return nullptr;
-        if (parent.try_as<Controls::ScrollViewer>()) return parent;
-        cur = parent;
-    }
-    return nullptr;
-}
-
-// Does the panel (slot rect + dx) lie inside the viewport horizontally? Vertical position is ignored: the user's
-// styler already shifts the whole frame down, which would clip the bottom of every candidate alike.
-bool FitsHorizontally(Controls::Grid const& panel, FrameworkElement const& vp, double dx) {
-    try {
-        panel.RenderTransform(nullptr);
-        panel.UpdateLayout();
-        double w = panel.ActualWidth();
-        if (!vp || vp.ActualWidth() < 1 || w < 1) return false;
-        auto r = panel.TransformToVisual(vp).TransformBounds(winrt::Windows::Foundation::Rect{0, 0, (float)w, (float)panel.ActualHeight()});
-        const double tol = 12;
-        return r.X + dx >= -tol && r.X + dx + r.Width <= vp.ActualWidth() + tol;
-    } catch (...) {
-        return false;
-    }
-}
-
-void SetOffset(Controls::Grid const& panel, double dx) {
-    if (dx == 0) { panel.RenderTransform(nullptr); return; }
-    Media::TranslateTransform t;
-    t.X(dx);
-    panel.RenderTransform(t);
-}
-
+// Right column next to Grid#MainMenu; hidden (never over the pinned apps) when the frame is too narrow.
 void ApplyPlacement(Controls::Grid const& panel, Controls::Grid const& root) {
+    static int lastState = -1;  // 0 hidden, 1 shown, log on change only
     double w = g_set.panelWidth, gap = g_set.panelGap;
-    panel.Width(w);
-    panel.VerticalAlignment(VerticalAlignment::Stretch);
-    auto vp = ViewportOf(root);
-    int mode = g_set.placement;
-    const wchar_t* chosen = L"pinned";
-
-    auto outside = [&](bool right) {
-        panel.HorizontalAlignment(right ? HorizontalAlignment::Right : HorizontalAlignment::Left);
-        panel.Margin(ThicknessHelper::FromLengths(0, 0, 0, 0));
-        double dx = right ? (w + gap) : -(w + gap);
-        // the slot lies at the frame's edge; the offset moves it just beyond that edge
-        return dx;
-    };
-    bool done = false;
-    if (mode == 0 || mode == 1) {
-        double dx = outside(true);
-        if (mode == 1 || FitsHorizontally(panel, vp, dx)) { SetOffset(panel, dx); chosen = L"right"; done = true; }
+    bool ok = false;
+    double top = 0, bottom = 0;
+    try {
+        auto menu = FindNamed(root, L"MainMenu");
+        if (menu) {
+            if (root.ActualWidth() < 1 || menu.ActualWidth() < 1) root.UpdateLayout();
+            double rw = root.ActualWidth(), mw = menu.ActualWidth();
+            if (rw > 1 && mw > 1) {
+                auto r = menu.TransformToVisual(root).TransformBounds(
+                    winrt::Windows::Foundation::Rect{0, 0, (float)mw, (float)menu.ActualHeight()});
+                ok = (rw - (r.X + r.Width)) >= (w + 2 * gap) - 1;
+                top = std::max(0.0, (double)r.Y);
+                bottom = std::max(0.0, root.ActualHeight() - (r.Y + r.Height));
+                if (!ok && lastState != 0) Wh_Log(L"frame too narrow (root %.0f, MainMenu right edge %.0f, need %.0f free): panel hidden, run widen-start-for-phone.ps1", rw, (double)(r.X + r.Width), w + 2 * gap);
+            } else {
+                return;  // layout not ready yet: leave as is, the next refresh retries
+            }
+        } else if (lastState != 0) {
+            Wh_Log(L"Grid#MainMenu not found: panel hidden");
+        }
+    } catch (...) {
+        ok = false;
     }
-    if (!done && (mode == 0 || mode == 2)) {
-        double dx = outside(false);
-        if (mode == 2 || FitsHorizontally(panel, vp, dx)) { SetOffset(panel, dx); chosen = L"left"; done = true; }
+    if (ok) {
+        panel.Width(w);
+        panel.HorizontalAlignment(HorizontalAlignment::Right);
+        panel.VerticalAlignment(VerticalAlignment::Stretch);
+        panel.RenderTransform(nullptr);
+        panel.Margin(ThicknessHelper::FromLengths(0, top, gap, bottom));
+        panel.Visibility(Visibility::Visible);
+        if (lastState != 1) Wh_Log(L"placement: right column (top %.0f bottom %.0f)", top, bottom);
+    } else {
+        panel.Visibility(Visibility::Collapsed);  // our own element only
     }
-    if (!done) {
-        // The left column is the pinned list; All apps is the right column of Grid#SideBySidePinnedWrapper.
-        panel.HorizontalAlignment(HorizontalAlignment::Left);
-        panel.Width(std::min(w, 580.0));
-        panel.Margin(ThicknessHelper::FromLengths(20, 72, 0, 64));
-        SetOffset(panel, 0);
-    }
-    static const wchar_t* last = nullptr;
-    if (last != chosen) { last = chosen; Wh_Log(L"placement: %s", chosen); }
+    lastState = ok ? 1 : 0;
 }
 
 // Idempotent: adds the panel once, refreshes it otherwise.
@@ -941,7 +897,7 @@ void StartTimer() {
         try {
             if (!g_visible) return;
             if (auto root = GetAnimationRoot()) {
-                if (auto p = FindPanel(root)) Refresh(p);
+                if (auto p = FindPanel(root)) { ApplyPlacement(p, root); Refresh(p); }
             }
         } catch (...) {
         }
