@@ -13,7 +13,7 @@
 // @description:ko-KR macOS처럼 마우스를 올리면 작업 표시줄 아이콘이 애니메이션됩니다
 // @description:pt-BR Anima os ícones da barra de tarefas ao passar o mouse, como no macOS
 // @description:it-IT Anima le icone della barra delle applicazioni al passaggio del mouse, come su macOS
-// @version           1.9.6-seelenwave
+// @version           1.9.7-seelenwave
 // @author            Ph0en1x-dev
 // @github            https://github.com/Ph0en1x-dev
 // @include           explorer.exe
@@ -706,6 +706,175 @@ static void UnwatchParkedButtons() {
     g_parkMarginSet = false;
     g_parkRow = nullptr;
     g_parkFrame = nullptr;
+}
+
+// 1.9.7: keep the hidden system tray out of the dock. The tray is hidden by windows-11-taskbar-styler rules
+// (Width 0, MaxWidth 0, Opacity 0, no hit testing on SystemTrayFrame; Opacity 0 and no hit testing on
+// SystemTrayFrameGrid). At logon those rules sometimes do not stick, the invisible tray keeps its width and the
+// dock's shelf extends over it as an empty black block. The dock now asserts the same values itself.
+// Event driven, nothing polls: handlers are registered once per element (Loaded, Unloaded, SizeChanged and a
+// change callback for each hidden property) and a value is only written when it differs. The tray is never set
+// to Visibility=Collapsed (that caused Explorer crash loops).
+static winrt::weak_ref<FrameworkElement> g_trayFrameRef, g_trayGridRef, g_trayRepeaterRef;
+static winrt::event_token g_trayFrameLoadedTok{}, g_trayFrameUnloadedTok{}, g_trayFrameSizeTok{};
+static winrt::event_token g_trayGridLoadedTok{}, g_trayGridSizeTok{}, g_trayRepeaterSizeTok{};
+static int64_t g_trayFrameProps[4]{}, g_trayGridProps[2]{};
+static bool g_trayGridAttached = false;
+static std::atomic<bool> g_trayAttached = false;
+static bool g_trayBusy = false;
+static int g_trayBurst = 0;
+static std::chrono::steady_clock::time_point g_trayBurstStart{};
+
+static void EnforceTray() {
+    if (g_unloading || g_trayBusy) return;
+    // Safety net: if something else keeps undoing the hide, give up for the second instead of fighting it.
+    auto now = std::chrono::steady_clock::now();
+    if (now - g_trayBurstStart > std::chrono::seconds(1)) {
+        g_trayBurstStart = now;
+        g_trayBurst = 0;
+    }
+    if (++g_trayBurst > 60) return;
+    g_trayBusy = true;
+    try {
+        if (auto f = g_trayFrameRef.get()) {
+            if (f.Width() != 0.0) f.Width(0.0);
+            if (f.MaxWidth() != 0.0) f.MaxWidth(0.0);
+            if (f.Opacity() != 0.0) f.Opacity(0.0);
+            if (f.IsHitTestVisible()) f.IsHitTestVisible(false);
+        }
+        if (auto g = g_trayGridRef.get()) {
+            if (g.Opacity() != 0.0) g.Opacity(0.0);
+            if (g.IsHitTestVisible()) g.IsHitTestVisible(false);
+        }
+    } catch (...) {
+    }
+    g_trayBusy = false;
+}
+
+static void TrayAttachGrid(FrameworkElement const& frame) {
+    if (g_trayGridAttached || g_unloading) return;
+    auto grid = FindNamedDescendant(frame, L"SystemTrayFrameGrid");
+    if (!grid) return;
+    g_trayGridRef = winrt::make_weak(grid);
+    g_trayGridLoadedTok = grid.Loaded([](auto const&, auto const&) {
+        g_trayBurst = 0;
+        EnforceTray();
+    });
+    g_trayGridSizeTok = grid.SizeChanged([](auto const&, auto const&) { EnforceTray(); });
+    DependencyProperty gp[2] = {UIElement::OpacityProperty(), UIElement::IsHitTestVisibleProperty()};
+    for (int i = 0; i < 2; i++) {
+        g_trayGridProps[i] = grid.RegisterPropertyChangedCallback(gp[i], [](auto const&, auto const&) { EnforceTray(); });
+    }
+    g_trayGridAttached = true;
+}
+
+static void TrayDetach() {
+    if (auto f = g_trayFrameRef.get()) {
+        try {
+            if (g_trayFrameLoadedTok) f.Loaded(g_trayFrameLoadedTok);
+            if (g_trayFrameUnloadedTok) f.Unloaded(g_trayFrameUnloadedTok);
+            if (g_trayFrameSizeTok) f.SizeChanged(g_trayFrameSizeTok);
+            DependencyProperty fp[4] = {FrameworkElement::WidthProperty(), FrameworkElement::MaxWidthProperty(),
+                                        UIElement::OpacityProperty(), UIElement::IsHitTestVisibleProperty()};
+            for (int i = 0; i < 4; i++) {
+                if (g_trayFrameProps[i]) f.UnregisterPropertyChangedCallback(fp[i], g_trayFrameProps[i]);
+            }
+        } catch (...) {
+        }
+    }
+    if (auto g = g_trayGridRef.get()) {
+        try {
+            if (g_trayGridLoadedTok) g.Loaded(g_trayGridLoadedTok);
+            if (g_trayGridSizeTok) g.SizeChanged(g_trayGridSizeTok);
+            DependencyProperty gp[2] = {UIElement::OpacityProperty(), UIElement::IsHitTestVisibleProperty()};
+            for (int i = 0; i < 2; i++) {
+                if (g_trayGridProps[i]) g.UnregisterPropertyChangedCallback(gp[i], g_trayGridProps[i]);
+            }
+        } catch (...) {
+        }
+    }
+    g_trayFrameLoadedTok = g_trayFrameUnloadedTok = g_trayFrameSizeTok = {};
+    g_trayGridLoadedTok = g_trayGridSizeTok = {};
+    for (auto& t : g_trayFrameProps) t = 0;
+    for (auto& t : g_trayGridProps) t = 0;
+    g_trayFrameRef = nullptr;
+    g_trayGridRef = nullptr;
+    g_trayGridAttached = false;
+    g_trayAttached = false;
+}
+
+// Looks for the tray among the taskbar row's realized children (shallow, no tree walk) and attaches once.
+static void TrayScan(FrameworkElement const& repeater) {
+    if (g_unloading || g_trayAttached.load() || !repeater) return;
+    FrameworkElement tray{nullptr};
+    int c = VisualTreeHelper::GetChildrenCount(repeater);
+    for (int i = 0; i < c && !tray; i++) {
+        auto ch = VisualTreeHelper::GetChild(repeater, i).try_as<FrameworkElement>();
+        if (!ch || winrt::get_class_name(ch) != L"Taskbar.TaskbarExtensionElement") continue;
+        tray = FindDescendantByClass(ch, L"SystemTray.SystemTrayFrame");
+    }
+    if (!tray) return;
+    TrayDetach();
+    g_trayFrameRef = winrt::make_weak(tray);
+    g_trayFrameLoadedTok = tray.Loaded([](auto const& s, auto const&) {
+        g_trayBurst = 0;
+        if (auto f = s.template try_as<FrameworkElement>()) TrayAttachGrid(f);
+        EnforceTray();
+    });
+    g_trayFrameUnloadedTok = tray.Unloaded([](auto const&, auto const&) {
+        // Gone from the tree: let the next layout look for the tray again.
+        g_trayAttached = false;
+    });
+    g_trayFrameSizeTok = tray.SizeChanged([](auto const& s, auto const&) {
+        if (auto f = s.template try_as<FrameworkElement>()) TrayAttachGrid(f);
+        EnforceTray();
+    });
+    DependencyProperty fp[4] = {FrameworkElement::WidthProperty(), FrameworkElement::MaxWidthProperty(),
+                                UIElement::OpacityProperty(), UIElement::IsHitTestVisibleProperty()};
+    for (int i = 0; i < 4; i++) {
+        g_trayFrameProps[i] = tray.RegisterPropertyChangedCallback(fp[i], [](auto const&, auto const&) { EnforceTray(); });
+    }
+    g_trayAttached = true;
+    TrayAttachGrid(tray);
+    g_trayBurst = 0;
+    EnforceTray();
+    Wh_Log(L"DockAnimation: tray hide enforced (w=%.1f)", tray.ActualWidth());
+}
+
+// Called on every taskbar layout pass and pointer move; once the tray is attached this is one atomic read.
+static void TrayEnsure(FrameworkElement const& taskbarFrame) {
+    if (g_unloading || g_trayAttached.load() || !taskbarFrame) return;
+    try {
+        auto repeater = g_trayRepeaterRef.get();
+        if (!repeater) {
+            repeater = FindNamedDescendant(taskbarFrame, L"TaskbarFrameRepeater");
+            if (!repeater) return;
+            g_trayRepeaterRef = winrt::make_weak(repeater);
+            // The row is resized when the tray or a button is realized or changes: look again then.
+            g_trayRepeaterSizeTok = repeater.SizeChanged([](auto const& s, auto const&) {
+                if (auto r = s.template try_as<FrameworkElement>()) {
+                    try {
+                        TrayScan(r);
+                    } catch (...) {
+                    }
+                }
+            });
+        }
+        TrayScan(repeater);
+    } catch (...) {
+    }
+}
+
+static void TrayUnwatch() {
+    try {
+        TrayDetach();
+        if (auto r = g_trayRepeaterRef.get()) {
+            if (g_trayRepeaterSizeTok) r.SizeChanged(g_trayRepeaterSizeTok);
+        }
+    } catch (...) {
+    }
+    g_trayRepeaterSizeTok = {};
+    g_trayRepeaterRef = nullptr;
 }
 
 void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, double dtSec) {
@@ -1609,6 +1778,7 @@ int WINAPI TaskbarFrame_OnPointerMoved_Hook(void* pThis, void* pArgs) {
     ((IUnknown*)pArgs)->QueryInterface(winrt::guid_of<Input::PointerRoutedEventArgs>(), winrt::put_abi(args));
     if (!args)
         return original();
+    TrayEnsure(element);
     // Initialize animation hooks only once
     if (g_contexts.find(pThis) == g_contexts.end()) {
         InitializeAnimationHooks(pThis, element);
@@ -1616,6 +1786,25 @@ int WINAPI TaskbarFrame_OnPointerMoved_Hook(void* pThis, void* pArgs) {
     // Forward event to existing logic
     OnTaskbarPointerMoved(pThis, args);
     return original();
+}
+
+// 1.9.7: runs on every taskbar layout pass, which includes the first one after the tree is (re)created, so the
+// tray is handled without waiting for the pointer. After the original so the tray's realized children exist.
+using TaskbarFrame_MeasureOverride_t =
+    int(WINAPI*)(void* pThis, winrt::Windows::Foundation::Size size, winrt::Windows::Foundation::Size* resultSize);
+TaskbarFrame_MeasureOverride_t TaskbarFrame_MeasureOverride_Original;
+int WINAPI TaskbarFrame_MeasureOverride_Hook(void* pThis, winrt::Windows::Foundation::Size size,
+                                             winrt::Windows::Foundation::Size* resultSize) {
+    int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
+    if (!g_unloading && !g_trayAttached.load()) {
+        try {
+            FrameworkElement element = nullptr;
+            ((IUnknown*)pThis)->QueryInterface(winrt::guid_of<FrameworkElement>(), winrt::put_abi(element));
+            if (element) TrayEnsure(element);
+        } catch (...) {
+        }
+    }
+    return ret;
 }
 
 using TaskbarFrame_OnPointerExited_t = int(WINAPI*)(void* pThis, void* pArgs);
@@ -1697,6 +1886,14 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
             },
             &TaskbarFrame_OnPointerExited_Original,
             TaskbarFrame_OnPointerExited_Hook,
+        },
+        {
+            {
+                LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarFrame,struct winrt::Windows::UI::Xaml::IFrameworkElementOverrides>::MeasureOverride(struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"
+            },
+            &TaskbarFrame_MeasureOverride_Original,
+            TaskbarFrame_MeasureOverride_Hook,
+            true,  // Optional: without it the tray is still handled on the first pointer move over the taskbar.
         },
     };
     if (!HookSymbols(module, taskbarViewHooks, ARRAYSIZE(taskbarViewHooks))) {
@@ -1831,6 +2028,7 @@ void Wh_ModBeforeUninit() {
             UnwatchParkedButtons();
         } catch (...) {
         }
+        TrayUnwatch();
         try {
             if (g_isRenderingHooked.exchange(false)) {
                 Media::CompositionTarget::Rendering(g_renderingToken);
@@ -1868,6 +2066,7 @@ void Wh_ModBeforeUninit() {
         // No taskbar window at all: nothing is rendering on it, clean up here as before.
         try {
             UnhookPopClicks();
+            TrayUnwatch();
             if (g_isRenderingHooked.exchange(false)) {
                 Media::CompositionTarget::Rendering(g_renderingToken);
             }
