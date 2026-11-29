@@ -37,12 +37,24 @@ rep("#include <hidpi.h>\n", """#include <hidpi.h>
 rep("*/\n// ==/WindhawkModSettings==", """- lookupTap: true
   $name: Three-finger tap looks up a word
   $description: Like macOS Lookup - tap with three fingers on a word (or a selection) for the dictionary, Wikipedia and the local model. Set the Windows three-finger tap to "Nothing"
+- ocrEnabled: true
+  $name: Lookup reads the text in a picture first
+  $description: A sandboxed OCR helper (OCRia-nano-1, no network) reads the picture; if it finds text the fast text model explains it, otherwise the slower vision model describes the picture. Needs install-ocr.ps1 (in the radial folder) to have been run
+- ocrMinWords: 4
+  $name: Words of text that count as "text in the picture"
+  $description: Fewer words than this and the picture goes to the vision model instead (1-50)
+- ocrIdleSeconds: 120
+  $name: OCR helper stops after this many idle seconds
+  $description: The helper starts on the first picture lookup and keeps the OCR model in memory (about 150 MB) until this long after the last one (10-3600)
 */
 // ==/WindhawkModSettings==""")
-rep("    bool touchpadGesture = true;\n};", "    bool touchpadGesture = true;\n    bool lookupTap = true;\n};")
+rep("    bool touchpadGesture = true;\n};", "    bool touchpadGesture = true;\n    bool ocrEnabled = true;\n    int ocrMinWords = 4;\n    int ocrIdleSeconds = 120;\n    bool lookupTap = true;\n};")
 rep("    s.touchpadGesture = Wh_GetIntSetting(L\"touchpadGesture\") != 0;\n",
     "    s.touchpadGesture = Wh_GetIntSetting(L\"touchpadGesture\") != 0;\n"
-    "    s.lookupTap = Wh_GetIntSetting(L\"lookupTap\") != 0;\n")
+    "    s.lookupTap = Wh_GetIntSetting(L\"lookupTap\") != 0;\n"
+    "    s.ocrEnabled = Wh_GetIntSetting(L\"ocrEnabled\") != 0;\n"
+    "    s.ocrMinWords = std::clamp(Wh_GetIntSetting(L\"ocrMinWords\"), 1, 50);\n"
+    "    s.ocrIdleSeconds = std::clamp(Wh_GetIntSetting(L\"ocrIdleSeconds\"), 10, 3600);\n")
 
 # --- messages, shared state, forward declarations -----------------------------
 rep("constexpr UINT WM_RS_SWIPE_DOWN = WM_APP + 16;\n", """constexpr UINT WM_RS_SWIPE_DOWN = WM_APP + 16;

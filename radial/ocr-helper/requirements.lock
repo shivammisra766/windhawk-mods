@@ -1,0 +1,8 @@
+# Pinned for CPython 3.11 on Windows x64 (the only wheels hashed here). Generated 2026-11-29 from PyPI:
+#   pip download --only-binary :all: liteparse==2.21.4 pillow==13.0.0 ; sha256sum *.whl
+# Install with: pip install --only-binary :all: --require-hashes --no-deps -r requirements.lock
+# Neither package has runtime dependencies (liteparse is a Rust extension, pillow is self-contained).
+liteparse==2.21.4 \
+    --hash=sha256:d1fa4b8dfdcdaeb61cd23771b7e55ea7271e98e23edf606a8add9b7b4d306a6b
+pillow==13.0.0 \
+    --hash=sha256:d7710eb676e9bb68965cb045be0d333b4c0d7f9dfbaa7fbf121385b1588683d3
