@@ -561,6 +561,7 @@ DWORD WINAPI BarThread(void*) {
     }
 
     g_clock.Stop();
+    PhonePanelShutdown();  // Closes WebView2 before the DLL can unload.
     if (g_foregroundHook) UnhookWinEvent(g_foregroundHook);
     if (g_titleHook) UnhookWinEvent(g_titleHook);
     if (g_netNotify) CancelMibChangeNotify2(g_netNotify);

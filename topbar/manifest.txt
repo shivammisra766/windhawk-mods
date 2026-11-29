@@ -8,6 +8,7 @@ core/surface.inc
 core/text.inc
 core/settings.inc
 core/loc.inc
+bar/phonepanel.h
 bar/state.inc
 bar/render.inc
 bar/module.inc
@@ -24,5 +25,7 @@ bar/island.inc
 alerts/alerts.inc
 alerts/levels.inc
 bar/transfers.inc
+bar/phonepanel.inc
+bar/phone.inc
 bar/window.inc
 bar/tail.inc
