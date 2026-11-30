@@ -23,7 +23,7 @@ A macOS-style Windows 11 desktop built on [Windhawk](https://windhawk.net): a to
 | `local@tray-bridge` | explorer.exe | 1.11 |
 | `local@panel-split` | ShellExperienceHost, ShellHost | 1.14 |
 | `local@start-menu-pop` | StartMenuExperienceHost, SearchHost | 2.5 |
-| `local@taskbar-dock-seelen-wave` | explorer.exe (patched taskbar-dock-animation) | 1.9.2-seelenwave |
+| `local@taskbar-dock-seelen-wave` | explorer.exe (patched taskbar-dock-animation) | 1.9.7-seelenwave |
 | `local@translucent-windows` | File Explorer windows (patched Translucent Windows) | 1.8.2.5 |
 | `local@parallax-wallpaper-idle` | its own tool process (patched parallax-wallpaper: stops when idle, pauses behind maximized windows) | 0.9.2.1 |
 | `local@dark-shutdown-dialog` | explorer.exe | 1.0.2 |
