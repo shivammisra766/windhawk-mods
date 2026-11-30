@@ -1,0 +1,210 @@
+/* =========================================================
+   Bloom then holo (mixc): the island blooms, then opens into the Holo scene.
+   Entrance/exit are driven from JS (two progress values), not CSS keyframes, so they can be interrupted.
+   ========================================================= */
+/* the kit fades full hosts in on pointer opens; this concept's pill must be solid from the first frame */
+#start.full.anim:has(> .c-mixc) { animation: none; }
+
+.c-mixc {
+  --ph-card: rgba(255, 255, 255, 0.1); --ph-card-hi: rgba(255, 255, 255, 0.16); --ph-dim: #a3acd6; --ph-text2: #d6dbf5; --ph-accent: #b9c6ff; --ph-call: rgba(70, 209, 154, 0.2);
+  --ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --liquid: #050507;
+  position: absolute; inset: 0; overflow: hidden; color: #eef1ff;
+}
+
+/* ---------- space: cobalt, with a black ink layer the liquid spreads as before it thins away ---------- */
+.c-mixc .space {
+  position: absolute; inset: 0;
+  background:
+    radial-gradient(ellipse 46% 52% at 50% 40%, rgba(52, 78, 214, 0.42), transparent 70%),
+    radial-gradient(ellipse 120% 90% at 50% 36%, rgba(12, 20, 86, 0.8), rgba(4, 7, 34, 0.95) 75%);
+  backdrop-filter: blur(26px) saturate(1.25);
+}
+.c-mixc .ink { position: absolute; inset: 0; background: radial-gradient(ellipse 70% 90% at 50% 0%, var(--liquid) 40%, rgba(5, 5, 7, 0.7)); opacity: 0; }
+.c-mixc .floor {
+  position: absolute; left: 50%; bottom: 40px; width: 1240px; height: 300px; transform: translateX(-50%);
+  background: radial-gradient(ellipse 50% 42% at 50% 55%, rgba(120, 140, 255, 0.2), rgba(80, 100, 230, 0.06) 60%, transparent 75%);
+}
+
+/* ---------- the liquid: pill -> bloom -> neck (SVG path geometry, no blur filter) ---------- */
+.c-mixc .liq { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.c-mixc .liq path { fill: var(--liquid); pointer-events: visiblePainted; filter: drop-shadow(0 10px 18px rgba(0, 0, 10, 0.45)); }
+
+/* ---------- the island pill in the neck, exactly where the bar's island was ---------- */
+.c-mixc .isl {
+  position: absolute; z-index: 3; left: calc(50% - 75px); top: 8px; width: 150px; height: 34px; border-radius: 17px; padding: 0 14px;
+  display: flex; align-items: center; justify-content: center; gap: 8px; background: #000;
+  font: 600 13px var(--font); color: #e8e8e8; white-space: nowrap;
+}
+.c-mixc .isl b { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.c-mixc .isl .sub { font-weight: 500; color: #a6f0cf; flex: none; }
+.c-mixc .isl .st { display: grid; place-items: center; color: #c7b8ff; }
+.c-mixc .isl .st svg { width: 14px; height: 14px; }
+.c-mixc .isl .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
+.c-mixc .isl.ring::after {
+  content: ""; position: absolute; inset: -2px; border-radius: 19px; border: 1.5px solid var(--ok); pointer-events: none;
+  animation: mixc-pulse 1.4s cubic-bezier(0.23, 1, 0.32, 1) infinite;
+}
+.c-mixc .isl.live { box-shadow: inset 0 0 0 1px rgba(70, 209, 154, 0.45); }
+@keyframes mixc-pulse { from { opacity: 0.9; transform: scale(1); } to { opacity: 0; transform: scale(1.08, 1.4); } }
+
+/* ---------- 3D stage ---------- */
+.c-mixc .stage { position: absolute; inset: 0; perspective: 1200px; perspective-origin: 50% 41%; }
+.c-mixc .world { position: absolute; inset: 0; transform-style: preserve-3d; }
+
+/* ---------- the phone, hanging from the neck; it tilts about its top centre, where it hangs ---------- */
+.c-mixc .phonepos {
+  position: absolute; left: 50%; top: 64px; width: 292px; height: 560px; margin-left: -146px; transform-style: preserve-3d;
+}
+.c-mixc .enter, .c-mixc .rig { position: absolute; inset: 0; transform-style: preserve-3d; }
+.c-mixc .rig { transform-origin: 50% 0 0; }
+.c-mixc .slice {
+  position: absolute; inset: 0; border-radius: 46px;
+  background: linear-gradient(135deg, #5b6386 0%, #23273c 38%, #151827 62%, #464d6c 100%);
+}
+.c-mixc .slice:nth-child(1) { background: linear-gradient(135deg, #b9c3ec 0%, #4d5577 30%, #1b1e30 60%, #7d88b8 100%); }
+.c-mixc .slice:nth-child(8) { box-shadow: 0 40px 60px -20px rgba(0, 0, 18, 0.7); }
+/* the settled liquid neck rides in the rig, just behind the face, so it tilts with the phone */
+.c-mixc .neck { position: absolute; left: 50%; top: 0; width: 1px; height: 1px; overflow: visible; transform: translateZ(-1px); pointer-events: none; }
+.c-mixc .neck path { fill: var(--liquid); pointer-events: visiblePainted; }
+.c-mixc .face {
+  position: absolute; inset: 0; border-radius: 46px; padding: 9px; background: #04050b;
+  box-shadow: inset 0 0 0 1.5px rgba(205, 215, 255, 0.5), inset 0 0 0 3px #0a0c18;
+}
+.c-mixc .screen {
+  position: relative; height: 100%; border-radius: 38px; overflow: hidden; display: flex; flex-direction: column; gap: 8px; padding: 12px 12px 10px;
+  background: linear-gradient(180deg, rgba(8, 12, 48, 0.5), rgba(6, 9, 40, 0.9) 55%), url("../wallpaper.jpg") 68% 40% / 980px auto;
+}
+.c-mixc .gloss {
+  position: absolute; inset: 0; border-radius: 46px; pointer-events: none;
+  background: linear-gradient(115deg, transparent 32%, rgba(220, 228, 255, 0.07) 44%, rgba(220, 228, 255, 0.02) 52%, transparent 60%);
+  background-size: 200% 200%; background-position: calc(50% - var(--gx, 0) * 40%) calc(50% + var(--gy, 0) * 30%);
+}
+.c-mixc .reflect {
+  position: absolute; left: 7%; right: 7%; top: calc(100% + 8px); height: 74px; border-radius: 40px 40px 0 0; pointer-events: none;
+  background: linear-gradient(180deg, rgba(150, 168, 255, 0.24), rgba(90, 110, 230, 0.06) 60%, transparent);
+  filter: blur(7px); opacity: 0.8;
+}
+
+/* phone screen content */
+.c-mixc .sbar { display: flex; justify-content: space-between; align-items: center; padding: 2px 10px 0; font-size: 12px; font-weight: 600; }
+.c-mixc .sbar .r { display: flex; align-items: center; gap: 6px; }
+.c-mixc .sbar svg.i { width: 13px; height: 13px; stroke-width: 2; }
+.c-mixc .sbar .lk { padding: 1px 7px; border-radius: 8px; background: rgba(255, 181, 71, 0.22); color: #ffd79a; font-weight: 600; }
+.c-mixc .sbar .lk.offline { background: rgba(255, 255, 255, 0.12); color: #d6dbf5; }
+.c-mixc .clock { text-align: center; font: 600 50px/1 var(--font-display); letter-spacing: -0.03em; margin-top: 8px; }
+.c-mixc .date { text-align: center; font-size: 13px; color: #d6dbf5; margin-bottom: 4px; }
+.c-mixc .phtabs { display: flex; gap: 3px; padding: 3px; border-radius: 12px; background: rgba(0, 0, 0, 0.34); }
+.c-mixc .phtabs button { flex: 1; padding: 6px 4px; border-radius: 9px; font-size: 12.5px; color: #d6dbf5; transition: background-color 160ms var(--ease); }
+.c-mixc .phtabs button:hover { background: rgba(255, 255, 255, 0.08); }
+.c-mixc .phtabs button[aria-selected="true"] { background: rgba(255, 255, 255, 0.18); color: #fff; font-weight: 600; }
+.c-mixc .stack { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; margin: 0 -4px; padding: 0 4px; scrollbar-color: rgba(200, 210, 255, 0.25) transparent; }
+.c-mixc .stack.off { opacity: 0.5; }
+.c-mixc .ph-notif { background: rgba(255, 255, 255, 0.11); flex: none; }
+.c-mixc .ph-notif .meta, .c-mixc .ph-notif .acts button, .c-mixc .ph-notif .sent, .c-mixc .ph-acts button, .c-mixc .ph-apps button, .c-mixc .synthetic { font-size: 12px; }
+.c-mixc .ph-notif .acts button { transition: background-color 160ms var(--ease); }
+.c-mixc .ph-notif .acts button:active, .c-mixc .ph-acts button:active, .c-mixc .phtabs button:active { transform: scale(0.97); }
+.c-mixc .ph-call { flex: none; }
+.c-mixc .ph-acts button { padding: 10px 2px 8px; text-align: center; line-height: 1.2; }
+.c-mixc .ph-apps { grid-template-columns: repeat(4, 1fr); gap: 12px 2px; padding-top: 4px; }
+.c-mixc .synthetic { display: block; padding: 6px 4px; }
+.c-mixc .clear { align-self: center; padding: 6px 12px; border-radius: 9px; font-size: 12.5px; color: #d6dbf5; }
+.c-mixc .clear:hover { background: rgba(255, 255, 255, 0.08); }
+.c-mixc .stat { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 12px; background: var(--ph-card); flex: none; }
+.c-mixc .stat > div:first-child { flex: 1; min-width: 0; }
+.c-mixc .stat b { display: block; font: 600 19px/1.15 var(--font-display); }
+.c-mixc .stat span { font-size: 12px; color: var(--ph-text2); }
+.c-mixc .stat .cell { width: 64px; height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.14); overflow: hidden; }
+.c-mixc .stat .cell i { display: block; height: 100%; background: var(--ok); border-radius: 5px; }
+
+/* a ringing phone glows, softly */
+.c-mixc.ringing .face::before {
+  content: ""; position: absolute; inset: -10px; border-radius: 54px; pointer-events: none;
+  box-shadow: 0 0 0 2px rgba(70, 209, 154, 0.55), 0 0 40px 6px rgba(70, 209, 154, 0.25);
+  animation: mixc-ring 1.4s ease-in-out infinite alternate;
+  /* the glow passes behind the neck, not across it */
+  -webkit-mask: linear-gradient(to right, #000 calc(50% - 112px), transparent calc(50% - 104px), transparent calc(50% + 104px), #000 calc(50% + 112px)) 0 0 / 100% 24px no-repeat, linear-gradient(#000, #000) 0 24px / 100% calc(100% - 24px) no-repeat;
+  mask: linear-gradient(to right, #000 calc(50% - 112px), transparent calc(50% - 104px), transparent calc(50% + 104px), #000 calc(50% + 112px)) 0 0 / 100% 24px no-repeat, linear-gradient(#000, #000) 0 24px / 100% calc(100% - 24px) no-repeat;
+}
+@keyframes mixc-ring { from { opacity: 0.35; } to { opacity: 1; } }
+
+/* ---------- the wings: one drum of glass tiles, pinned first then A-Z ---------- */
+.c-mixc .flow { position: absolute; left: 50%; top: 352px; width: 0; height: 0; transform-style: preserve-3d; --in: 1; }
+.c-mixc .row { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-style: preserve-3d; transform-origin: 0 0 120px; --o: 1; }
+/* --in is the entrance: tiles light up from the phone outward (ring index --d) */
+.c-mixc .tile, .c-mixc .chip { position: absolute; opacity: calc(var(--o) * clamp(0, var(--in) * 1.6 - var(--d, 0) * 0.16, 1)); }
+.c-mixc .hd { position: absolute; opacity: calc(var(--o) * var(--in)); }
+.c-mixc .tile {
+  width: 108px; height: 104px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 13px 6px 8px; border-radius: 16px;
+  background: linear-gradient(165deg, rgba(160, 178, 255, 0.17), rgba(96, 116, 236, 0.07));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 0 0 1px rgba(176, 190, 255, 0.14);
+  font-size: 12.5px; line-height: 1.25; color: #e8ecff; text-align: center;
+  transition: background-color 180ms var(--ease), box-shadow 180ms var(--ease), scale 160ms var(--ease);
+}
+.c-mixc .tile img { width: 44px; height: 44px; flex: none; transition: transform 180ms var(--ease); }
+.c-mixc .tile span { max-width: 100%; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.c-mixc .tile.lib { width: 92px; height: 96px; gap: 6px; padding: 11px 5px 6px; border-radius: 14px; font-size: 12px; line-height: 1.22; }
+.c-mixc .tile.lib img { width: 36px; height: 36px; }
+.c-mixc .tile:hover, .c-mixc .tile:focus-visible {
+  background: linear-gradient(165deg, rgba(176, 192, 255, 0.3), rgba(110, 130, 240, 0.14)); outline: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), inset 0 0 0 1px rgba(200, 212, 255, 0.4);
+}
+.c-mixc .tile:focus-visible { box-shadow: inset 0 0 0 2px #dfe5ff; }
+.c-mixc .tile:hover img { transform: translateY(-2px); }
+.c-mixc .tile:active { scale: 0.97; }
+.c-mixc .tile:disabled { pointer-events: none; }
+
+.c-mixc .chip {
+  width: 92px; height: 96px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; border-radius: 14px;
+  background: linear-gradient(165deg, rgba(185, 198, 255, 0.34), rgba(120, 136, 250, 0.16));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), inset 0 0 0 1px rgba(205, 215, 255, 0.3);
+}
+.c-mixc .chip b { font: 600 36px/1 var(--font-display); color: #fff; }
+.c-mixc .chip span { font-size: 12px; color: #d6dbf5; }
+.c-mixc .chip.hit { animation: mixc-hit 900ms var(--ease); }
+@keyframes mixc-hit { from { box-shadow: inset 0 0 0 2px #fff, 0 0 34px 6px rgba(185, 198, 255, 0.55); } }
+
+.c-mixc .hd { left: -170px; top: -20px; width: 340px; height: 40px; display: flex; align-items: center; justify-content: center; gap: 12px; }
+.c-mixc .hd b { font: 600 17px var(--font-display); color: #fff; }
+.c-mixc .hd span { font-size: 13px; color: #c7cff5; }
+.c-mixc .hd::before, .c-mixc .hd::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, transparent, rgba(190, 204, 255, 0.35), transparent); }
+
+/* ---------- A-Z rail ---------- */
+.c-mixc .rail {
+  position: absolute; right: 14px; top: 50%; transform: translateY(-52%); display: flex; flex-direction: column; gap: 1px; padding: 6px 4px; border-radius: 16px;
+  background: rgba(10, 16, 66, 0.6); box-shadow: inset 0 0 0 1px rgba(170, 186, 255, 0.12);
+}
+.c-mixc .rail button { width: 34px; height: 21px; border-radius: 7px; font: 600 12px var(--font-display); color: #c7cff5; transition: background-color 140ms var(--ease), color 140ms var(--ease); }
+.c-mixc .rail button:hover:not(:disabled) { background: rgba(190, 204, 255, 0.16); color: #fff; }
+.c-mixc .rail button.on { background: rgba(185, 198, 255, 0.22); color: #fff; }
+.c-mixc .rail button:disabled { color: rgba(199, 207, 245, 0.28); cursor: default; }
+.c-mixc .rail .all { height: 42px; margin-bottom: 4px; display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.1; background: rgba(185, 198, 255, 0.12); }
+.c-mixc .rail .all b { font-size: 12px; color: #fff; }
+
+/* ---------- floor console: account, places, power ---------- */
+.c-mixc .console {
+  position: absolute; left: 50%; bottom: 96px; transform: translateX(-50%); display: flex; align-items: center; gap: 2px; padding: 5px 6px; border-radius: 16px;
+  background: linear-gradient(180deg, rgba(30, 42, 122, 0.82), rgba(14, 20, 74, 0.9));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 14px 30px -6px rgba(0, 0, 20, 0.6);
+}
+.c-mixc .console .me { display: flex; align-items: center; gap: 9px; padding: 4px 10px 4px 4px; border-radius: 11px; font-size: 13px; }
+.c-mixc .console .me i { width: 28px; height: 28px; border-radius: 50%; background: #b9c6ff; color: #121a62; display: grid; place-items: center; font-style: normal; font-weight: 700; }
+.c-mixc .console .ic { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; color: #d6dbf5; }
+.c-mixc .console .ic:hover, .c-mixc .console .me:hover { background: rgba(190, 204, 255, 0.14); }
+.c-mixc .console button { transition: background-color 140ms var(--ease), transform 140ms var(--ease); }
+.c-mixc .console button:active { transform: scale(0.96); }
+.c-mixc .console .sep { width: 1px; height: 22px; margin: 0 5px; background: rgba(190, 204, 255, 0.18); }
+
+/* the scene is drawn for 1536 x 864; other screens scale the stage from the top (the liquid re-measures) */
+@media (max-height: 780px) { .c-mixc .stage { transform-origin: 50% 0; scale: 0.84; } }
+@media (min-height: 1000px) { .c-mixc .stage { transform-origin: 50% 0; scale: 1.2; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .c-mixc .chip.hit, .c-mixc.ringing .face::before, .c-mixc .isl.ring::after { animation: none; }
+  .c-mixc .isl.ring::after { opacity: 0.7; }
+  .c-mixc .tile:hover img { transform: none; }
+}
+
+/* 3D wrappers must not catch clicks in front of the phone screen (found during Mix B) */
+.c-mixc .world, .c-mixc .flow, .c-mixc .row, .c-mixc .phonepos, .c-mixc .enter, .c-mixc .rig { pointer-events: none; }
+.c-mixc .face, .c-mixc .tile, .c-mixc .chip, .c-mixc .hd { pointer-events: auto; }

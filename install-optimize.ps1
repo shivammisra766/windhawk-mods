@@ -2,18 +2,18 @@
 #  1. src\install-cleanup.ps1 (dump trap + old dumps removed, logging off in 4 mods; it makes its own backups)
 #  2. wt\parallax\install-parallax.ps1 (local@parallax-wallpaper-idle replaces parallax-wallpaper; own backup)
 #  3. bar 4.9 (32+64) and start-menu-pop 2.5 (64), then the bar process is restarted unelevated.
-# Undo for step 3: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-optimize.reg, then restart the bar.
+# Undo for step 3: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-optimize.reg, then restart the bar.
 $s = $PSScriptRoot
 $out = "$s\install-optimize-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-optimize.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-optimize.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
 
-  powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'D:\backups\windhawk-2026-11-06\src\install-cleanup.ps1' | Out-Null
-  $log.Add("cleanup: " + ((Get-Content 'D:\backups\windhawk-2026-11-06\src\install-cleanup-result.txt') -join ' | '))
-  powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'D:\backups\windhawk-2026-11-06\wt\parallax\install-parallax.ps1' | Out-Null
-  $log.Add("parallax: " + (Get-Content 'D:\backups\windhawk-2026-11-06\wt\parallax\install-parallax-result.txt'))
+  powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'D:\Computer_Science\projects\windhawk-mods\install-cleanup.ps1' | Out-Null
+  $log.Add("cleanup: " + ((Get-Content 'D:\Computer_Science\projects\windhawk-mods\install-cleanup-result.txt') -join ' | '))
+  powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'D:\Computer_Science\projects\windhawk-mods\wt\parallax\install-parallax.ps1' | Out-Null
+  $log.Add("parallax: " + (Get-Content 'D:\Computer_Science\projects\windhawk-mods\wt\parallax\install-parallax-result.txt'))
 
   $base = 'HKLM:\SOFTWARE\Windhawk\Engine\Mods'
   $now = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()

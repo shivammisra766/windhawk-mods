@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Start concepts, round 2</title>
+<link rel="stylesheet" href="proto.css">
+<link rel="stylesheet" href="concepts/_overlay.css">
+<link rel="stylesheet" href="concepts/bloom.css">
+<link rel="stylesheet" href="concepts/orbit.css">
+<link rel="stylesheet" href="concepts/holo.css">
+<link rel="stylesheet" href="concepts/horizon.css">
+<link rel="stylesheet" href="concepts/constellation.css">
+<link rel="stylesheet" href="concepts/mixc.css">
+<link rel="stylesheet" href="concepts/mixb.css">
+<link rel="stylesheet" href="concepts/mixa.css">
+
+</head>
+<body>
+  <div class="topbar" aria-hidden="true"><div class="pill">Shiva</div><div class="pill island">--:--</div><div class="pill">Wi-Fi  87%</div></div>
+
+  <aside class="proto" aria-label="Prototype controls">
+    <div class="seg">
+      <button data-c="bloom" title="Start grows out of the island">Island bloom</button>
+      <button data-c="orbit" title="Rings around a core, categories fan out">Orbit</button>
+      <button data-c="holo" title="A floating 3D phone with apps in depth">Holo phone</button>
+      <button data-c="horizon" title="The whole library on a curved band">Horizon</button>
+      <button data-c="mixa" title="Start blooms from the island; Holo lives inside the liquid shape">Holo in bloom</button>
+      <button data-c="mixb" title="Holo space; the phone drops from and stays on the island">Holo + island phone</button>
+      <button data-c="mixc" title="The island blooms, then opens into the full Holo scene">Bloom then holo</button>
+      <button data-c="constellation" title="Apps as a star map, the phone as a moon">Constellation</button>
+    </div>
+    <span class="sep"></span>
+    <button id="sim-call">Simulate call</button><button id="sim-link">Phone link: connected</button><button id="sim-reset">Reset</button>
+    <button id="help-btn" aria-expanded="false">How to try it</button>
+    <div class="help" hidden>
+      <p>Press <kbd>Win</kbd> or click Start in the dock. Type any letter to hand off to Command Palette.</p>
+      <p>Arrow keys move, <kbd>Enter</kbd> opens. <kbd>Ctrl+Shift+Enter</kbd>, right-click or <kbd>Shift+F10</kbd> gives Run as administrator.</p>
+      <p>Phone content is sample data. The app list and icons are your real 111 apps.</p>
+    </div>
+  </aside>
+
+  <div id="start"></div>
+
+  <nav class="dock" aria-label="Dock">
+    <button class="start" aria-label="Start" aria-expanded="false"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" style="stroke:none;fill:#9fc3ff"><rect x="3" y="3" width="8.2" height="8.2" rx="1.2"/><rect x="12.8" y="3" width="8.2" height="8.2" rx="1.2"/><rect x="3" y="12.8" width="8.2" height="8.2" rx="1.2"/><rect x="12.8" y="12.8" width="8.2" height="8.2" rx="1.2"/></svg></button>
+    <span class="sep"></span>
+    <span class="d"><img src="icons/file-explorer.png" alt=""></span>
+    <span class="d"><img src="icons/brave.png" alt=""></span>
+    <span class="d"><img src="icons/terminal.png" alt=""></span>
+    <span class="d"><img src="icons/visual-studio-code.png" alt=""></span>
+    <span class="d"><img src="icons/claude.png" alt=""></span>
+    <span class="d"><img src="icons/telegram-desktop.png" alt=""></span>
+  </nav>
+
+  <div class="cmdpal" hidden role="dialog" aria-label="Command Palette">
+    <div class="bar"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><input aria-label="Search" autocomplete="off"></div>
+    <div class="note">PowerToys Command Palette (mock). Start handed your first key over; Ctrl+Shift+Enter runs as administrator.</div>
+    <ul></ul>
+  </div>
+  <div class="toast" hidden role="status"></div>
+
+  <script src="data.js"></script>
+  <script src="concepts/bloom.js"></script>
+  <script src="concepts/orbit.js"></script>
+  <script src="concepts/holo.js"></script>
+  <script src="concepts/horizon.js"></script>
+  <script src="concepts/constellation.js"></script>
+  <script src="concepts/mixc.js"></script>
+  <script src="concepts/mixb.js"></script>
+  <script src="concepts/mixa.js"></script>
+  <script src="concepts/_overlay.js"></script>
+  <script src="proto.js"></script>
+</body>
+</html>

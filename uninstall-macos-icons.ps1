@@ -17,7 +17,7 @@ $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run elevated (Start-Process powershell -Verb RunAs).' }
 if (-not $BackupDir) {
-    $BackupDir = Get-ChildItem 'D:\backups\windhawk-2026-11-06' -Directory -Filter 'icons-backup-*' |
+    $BackupDir = Get-ChildItem 'D:\Computer_Science\projects\windhawk-mods' -Directory -Filter 'icons-backup-*' |
         Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
 }
 $stateFile = Join-Path $BackupDir 'state.json'

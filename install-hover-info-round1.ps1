@@ -10,7 +10,7 @@ $s = $PSScriptRoot
 $out = "$s\install-hover-info-result.txt"
 try {
   $id = 'local@file-hover-info'; $ver = '1.1.2.1'; $serial = '960001'; $dll = "$($id)_$($ver)_$serial.dll"
-  $backup = 'D:\backups\windhawk-2026-11-06\windhawk-hklm-before-hover-info-round1.reg'
+  $backup = 'D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-hover-info-round1.reg'
   reg export "HKLM\SOFTWARE\Windhawk" $backup /y | Out-Null
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path $backup)) { throw 'registry backup failed' }
   if (-not (Test-Path "$s\build\64\$dll")) { throw "dll missing: $s\build\64\$dll" }

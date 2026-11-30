@@ -1,6 +1,6 @@
 # Writes the OCR settings defaults for radial-window-switcher (a registry install does not add new settings). Run elevated.
 $k = 'HKLM:\SOFTWARE\Windhawk\Engine\Mods\radial-window-switcher'
-$log = 'D:\backups\windhawk-2026-11-06\wt\ocr\set-ocr-settings.log'
+$log = 'D:\Computer_Science\projects\windhawk-mods\wt\ocr\set-ocr-settings.log'
 New-ItemProperty -Path "$k\Settings" -Name 'ocrEnabled' -Value 1 -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path "$k\Settings" -Name 'ocrMinWords' -Value 4 -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path "$k\Settings" -Name 'ocrIdleSeconds' -Value 120 -PropertyType DWord -Force | Out-Null

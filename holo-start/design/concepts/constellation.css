@@ -1,0 +1,180 @@
+/* Constellation: the laptop as a star map. Everything scoped under .c-constellation. */
+.c-constellation {
+  --ph-card: rgba(160, 175, 255, 0.09); --ph-card-hi: rgba(160, 175, 255, 0.16); --ph-dim: #9aa5dc; --ph-text2: #cbd2f4; --ph-accent: #b9c5ff; --ph-call: rgba(255, 196, 120, 0.15);
+  position: absolute; inset: 0; overflow: hidden; color: #eef1ff;
+  background:
+    radial-gradient(ellipse 60% 55% at 50% 40%, rgba(22, 34, 96, 0.55), transparent 70%),
+    linear-gradient(180deg, rgba(3, 5, 20, 0.9) 0%, rgba(5, 9, 34, 0.86) 55%, rgba(8, 12, 44, 0.9) 100%);
+}
+.c-constellation .cst-dust { position: absolute; left: 0; top: 0; fill: #dfe6ff; pointer-events: none; will-change: transform; }
+.c-constellation .cst-dust .tw { animation: cst-tw 6s ease-in-out infinite; }
+@keyframes cst-tw { 50% { opacity: 0.08; } }
+
+.c-constellation .cst-sky { position: absolute; inset: 0; will-change: transform; transition: opacity 200ms ease; }
+.c-constellation .cst-lines { position: absolute; left: 0; top: 0; pointer-events: none; }
+.c-constellation .cst-lines line { stroke: rgba(var(--hue), 0.26); stroke-width: 1; }
+.c-constellation .cst-lines line.b { stroke: rgba(var(--hue), 0.42); }
+
+.c-constellation .cst-name {
+  position: absolute; display: flex; align-items: baseline; gap: 8px; white-space: nowrap; pointer-events: none;
+  font: 500 17px/26px var(--font-display); letter-spacing: -0.01em; color: rgb(var(--hue));
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.6);
+}
+.c-constellation .cst-name small { font: 400 12.5px var(--font); color: #a8b2e2; }
+
+/* ---------- stars ---------- */
+.c-constellation .star {
+  position: absolute; width: 36px; height: 36px; margin: -18px 0 0 -18px; display: grid; place-items: center; border-radius: 50%;
+  transition: transform 160ms var(--ease-out);
+}
+.c-constellation .star.pin { width: 52px; height: 52px; margin: -26px 0 0 -26px; }
+.c-constellation .star img { position: relative; width: 24px; height: 24px; filter: drop-shadow(0 0 6px rgba(var(--hue), 0.35)); }
+.c-constellation .star.pin img { width: 34px; height: 34px; filter: drop-shadow(0 0 10px rgba(var(--hue), 0.55)); }
+.c-constellation .star .glow {
+  position: absolute; inset: -6px; border-radius: 50%; pointer-events: none;
+  background: radial-gradient(circle, rgba(var(--hue), 0.3) 0%, rgba(var(--hue), 0.1) 45%, transparent 70%);
+  opacity: 0.75; animation: cst-breathe 6.5s ease-in-out infinite; animation-delay: var(--tw, 0s);
+  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+}
+.c-constellation .star.pin .glow { inset: -12px; background: radial-gradient(circle, rgba(var(--hue), 0.42) 0%, rgba(var(--hue), 0.14) 45%, transparent 70%); opacity: 1; }
+@keyframes cst-breathe { 50% { opacity: 0.45; } }
+.c-constellation .star .lbl {
+  position: absolute; left: 50%; top: calc(100% + 2px); transform: translateX(-50%); white-space: nowrap; pointer-events: none;
+  font-size: 12.5px; line-height: 16px; color: #e8ecff; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9), 0 0 10px rgba(3, 5, 20, 0.9);
+}
+.c-constellation .star:not(.pin) .lbl {
+  top: calc(100% + 4px); padding: 3px 8px; border-radius: 7px; background: rgba(8, 12, 36, 0.94); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+  opacity: 0; transform: translate(-50%, -3px); transition: opacity 140ms var(--ease-out), transform 160ms var(--ease-out); z-index: 2; text-shadow: none;
+}
+.c-constellation .star:hover, .c-constellation .star:focus-visible { z-index: 3; }
+.c-constellation .star:hover .glow, .c-constellation .star:focus-visible .glow { opacity: 1; transform: scale(1.25); animation: none; }
+.c-constellation .star:hover .lbl, .c-constellation .star:focus-visible .lbl { opacity: 1; transform: translate(-50%, 0); }
+.c-constellation .star:focus-visible { outline: none; box-shadow: 0 0 0 2px #dfe5ff, 0 0 18px rgba(var(--hue), 0.6); }
+.c-constellation .star:active { transform: scale(0.96); }
+
+/* ---------- list view: the same stars as A-Z columns ---------- */
+.c-constellation.list .star, .c-constellation.list .star.pin {
+  height: 28px; margin: 0; display: flex; align-items: center; gap: 10px; padding: 0 8px; border-radius: 8px; place-items: initial;
+}
+.c-constellation.list .star img { width: 20px; height: 20px; flex: none; filter: none; }
+.c-constellation.list .star .glow { display: none; }
+.c-constellation.list .star .lbl, .c-constellation.list .star:not(.pin) .lbl {
+  position: static; transform: none; opacity: 1; padding: 0; background: none; box-shadow: none; text-shadow: none;
+  font-size: 13px; color: #dde3ff; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+.c-constellation.list .star.pin .lbl { color: #fff; font-weight: 600; }
+.c-constellation.list .star:hover { background: rgba(170, 185, 255, 0.12); }
+.c-constellation.list .star:focus-visible { box-shadow: 0 0 0 2px #dfe5ff; }
+.c-constellation .cst-head { position: absolute; height: 28px; padding-left: 8px; display: flex; align-items: flex-end; padding-bottom: 3px; font: 600 14px var(--font-display); color: #aebcff; pointer-events: none; }
+
+/* ---------- moon (phone) ---------- */
+.c-constellation .cst-moonwrap { position: absolute; width: 0; height: 0; z-index: 4; }
+.c-constellation .cst-moon {
+  position: absolute; left: -64px; top: -64px; width: 128px; height: 128px; border-radius: 50%;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; color: #161b3f;
+  background: radial-gradient(circle at 36% 30%, #fbfaff 0%, #dfe3fb 38%, #aab3e6 78%, #8a93cf 100%);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.3), 0 0 40px rgba(170, 185, 255, 0.45), 0 0 110px rgba(120, 140, 255, 0.28), 0 18px 40px rgba(0, 0, 20, 0.5);
+  transition: transform 180ms var(--ease-out), box-shadow 180ms var(--ease-out);
+}
+.c-constellation .cst-moon b { font: 600 30px/1 var(--font-display); letter-spacing: -0.03em; }
+.c-constellation .cst-moon span { display: flex; align-items: center; gap: 2px; font-size: 13px; font-weight: 600; color: #2a3170; }
+.c-constellation .cst-moon span svg { width: 14px; height: 14px; stroke-width: 2; }
+.c-constellation .cst-moon:hover { transform: scale(1.03); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.45), 0 0 52px rgba(170, 185, 255, 0.6), 0 0 130px rgba(120, 140, 255, 0.34), 0 18px 40px rgba(0, 0, 20, 0.5); }
+.c-constellation .cst-moon:active { transform: scale(0.97); }
+.c-constellation .cst-moon:focus-visible { outline: 2px solid #eef1ff; outline-offset: 5px; border-radius: 50%; }
+.c-constellation .ringing .cst-moon { box-shadow: 0 0 0 1px rgba(255, 220, 170, 0.6), 0 0 46px rgba(255, 196, 120, 0.5), 0 0 110px rgba(255, 170, 90, 0.25), 0 18px 40px rgba(0, 0, 20, 0.5); }
+.c-constellation .cst-moon[aria-expanded="true"] { box-shadow: 0 0 0 2px #c9d3ff, 0 0 52px rgba(170, 185, 255, 0.6), 0 18px 40px rgba(0, 0, 20, 0.5); }
+.c-constellation .link-reconnecting .cst-moon { opacity: 0.8; background: radial-gradient(circle at 36% 30%, #e7e9fb, #bfc6ee 45%, #7c86c4 100%); }
+.c-constellation .link-offline .cst-moon { color: #d7dcf8; background: radial-gradient(circle at 70% 70%, #2a3170 0%, #161b44 60%, #0d1032 100%); box-shadow: inset 6px -4px 0 rgba(200, 210, 255, 0.35), 0 0 30px rgba(120, 140, 255, 0.2); }
+.c-constellation .link-offline .cst-moon span { color: #c3cbf2; }
+
+.c-constellation .cst-moonwrap .track { position: absolute; left: -93px; top: -93px; width: 186px; height: 186px; border-radius: 50%; border: 1px solid rgba(190, 200, 255, 0.14); pointer-events: none; }
+.c-constellation .link-reconnecting .track { border-style: dashed; border-color: rgba(190, 200, 255, 0.35); }
+.c-constellation .orbit { position: absolute; left: 0; top: 0; width: 0; height: 0; transform: rotate(var(--a)); animation: cst-orbit var(--d) linear infinite; pointer-events: none; }
+.c-constellation .orbit i { position: absolute; left: var(--r); top: -5px; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%; background: var(--c); box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.35), 0 0 12px var(--c); }
+@keyframes cst-orbit { to { transform: rotate(calc(var(--a) + 360deg)); } }
+.c-constellation .pulse { position: absolute; left: -64px; top: -64px; width: 128px; height: 128px; border-radius: 50%; pointer-events: none; opacity: 0; }
+.c-constellation .ringing .pulse { border: 3px solid #ffc878; opacity: 0.8; transform: scale(1.12); animation: cst-pulse 1.4s cubic-bezier(0.23, 1, 0.32, 1) infinite; }
+@keyframes cst-pulse { 0% { opacity: 0.9; transform: scale(1.06); } 100% { opacity: 0; transform: scale(1.7); } }
+
+.c-constellation .cst-cap {
+  position: absolute; left: 0; top: 108px; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 2px;
+  white-space: nowrap; font-size: 12.5px; color: #b9c3ee; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
+}
+.c-constellation .cst-cap b { font: 600 14px var(--font-display); color: #eef1ff; }
+.c-constellation .cst-cap.call { gap: 8px; color: #ffe2b8; font-size: 13.5px; }
+.c-constellation .cst-cap .btns { display: flex; gap: 8px; }
+.c-constellation .cst-cap .btns button { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 14px; border-radius: 16px; font-size: 13px; font-weight: 600; text-shadow: none; transition: transform 140ms var(--ease-out); }
+.c-constellation .cst-cap .btns button:active { transform: scale(0.96); }
+.c-constellation .cst-cap .btns svg { width: 16px; height: 16px; }
+.c-constellation .cst-cap .ans { background: var(--ok); color: #06170f; }
+.c-constellation .cst-cap .rej { background: var(--bad); color: #fff; }
+
+.c-constellation.phone-open .cst-sky { opacity: 0.3; }
+.c-constellation.phone-open .cst-sky:hover { opacity: 0.6; }
+
+/* ---------- phone device ---------- */
+.c-constellation .cst-phone {
+  position: absolute; z-index: 6; width: 336px; padding: 9px; border-radius: 44px;
+  background: linear-gradient(160deg, #3a3f63, #1b1e36 40%, #262a4a);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 30px 70px rgba(0, 0, 20, 0.65), 0 0 60px rgba(120, 140, 255, 0.18);
+}
+.c-constellation .cst-phone.enter { animation: cst-phone-in 220ms var(--ease-out); }
+@keyframes cst-phone-in { from { opacity: 0; transform: translateX(-12px) scale(0.97); } }
+.c-constellation .cst-phone .scr {
+  position: relative; height: 100%; display: flex; flex-direction: column; gap: 10px; padding: 14px 14px 12px; border-radius: 36px; overflow: hidden;
+  background: radial-gradient(ellipse 120% 60% at 50% 0%, #26306e 0%, #10143a 60%, #0a0d28 100%);
+}
+.c-constellation .cst-phone .sbar { display: flex; justify-content: space-between; align-items: center; padding: 0 36px 0 8px; font-size: 12px; color: #cbd2f4; }
+.c-constellation .cst-phone .sbar .bt { display: flex; align-items: center; gap: 2px; }
+.c-constellation .cst-phone .sbar svg { width: 13px; height: 13px; }
+.c-constellation .cst-phone .close { position: absolute; right: 12px; top: 10px; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: #cbd2f4; background: rgba(255, 255, 255, 0.07); }
+.c-constellation .cst-phone .close:hover { background: rgba(255, 255, 255, 0.15); color: #fff; }
+.c-constellation .cst-phone .close svg { width: 15px; height: 15px; }
+.c-constellation .cst-phone .clk { text-align: center; font: 600 46px/1 var(--font-display); letter-spacing: -0.03em; margin-top: 4px; }
+.c-constellation .cst-phone .date { text-align: center; margin-top: -6px; font-size: 13px; color: #cbd2f4; }
+.c-constellation .cst-phone .ptabs { display: flex; gap: 4px; padding: 3px; border-radius: 11px; background: rgba(255, 255, 255, 0.06); }
+.c-constellation .cst-phone .ptabs button { flex: 1; height: 30px; border-radius: 8px; font-size: 13px; color: #cbd2f4; transition: background-color 140ms ease; }
+.c-constellation .cst-phone .ptabs button small { font-size: 12px; color: #9aa5dc; }
+.c-constellation .cst-phone .ptabs button[aria-selected="true"] { background: rgba(185, 197, 255, 0.2); color: #fff; font-weight: 600; }
+.c-constellation .cst-phone .ptabs button[aria-selected="true"] small { color: #dfe5ff; }
+.c-constellation .cst-phone .stack { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding-right: 2px; }
+.c-constellation .cst-phone .scr.off .stack { opacity: 0.55; }
+.c-constellation .cst-phone .ph-apps { grid-template-columns: repeat(4, 1fr); gap: 14px 4px; padding-top: 6px; }
+.c-constellation .cst-phone .ph-apps button { font-size: 12px; }
+.c-constellation .cst-phone .clear { align-self: center; padding: 6px 12px; border-radius: 8px; font-size: 12.5px; color: #cbd2f4; }
+.c-constellation .cst-phone .clear:hover { background: rgba(255, 255, 255, 0.08); }
+.c-constellation .cst-phone .synthetic { text-align: center; font-size: 12px; color: #9aa5dc; }
+
+/* ---------- horizon: account, layout, places, power ---------- */
+.c-constellation .cst-horizon { position: absolute; left: 0; right: 0; bottom: 0; height: 92px; pointer-events: none; }
+.c-constellation .cst-horizon::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(190, 200, 255, 0.35) 20%, rgba(225, 230, 255, 0.6) 50%, rgba(190, 200, 255, 0.35) 80%, transparent);
+  box-shadow: 0 0 14px rgba(150, 170, 255, 0.4);
+}
+.c-constellation .cst-horizon::after { content: ""; position: absolute; inset: 1px 0 0; background: linear-gradient(180deg, rgba(60, 80, 190, 0.14), transparent 70%); }
+.c-constellation .cst-horizon .side { position: absolute; bottom: 24px; display: flex; align-items: center; gap: 6px; pointer-events: auto; z-index: 1; }
+.c-constellation .cst-horizon .l { left: 22px; }
+.c-constellation .cst-horizon .r { right: 22px; }
+.c-constellation .cst-horizon .me { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 12px 0 5px; border-radius: 20px; font-size: 13.5px; transition: background-color 140ms ease; }
+.c-constellation .cst-horizon .me i { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-style: normal; font-weight: 700; color: #141a44; background: radial-gradient(circle at 35% 30%, #fff, #b9c5ff); }
+.c-constellation .cst-horizon .seg { display: flex; gap: 2px; padding: 3px; margin-left: 10px; border-radius: 12px; background: rgba(170, 185, 255, 0.08); }
+.c-constellation .cst-horizon .seg button { height: 32px; padding: 0 14px; border-radius: 9px; font-size: 13px; color: #cbd2f4; transition: background-color 140ms ease, color 140ms ease; }
+.c-constellation .cst-horizon .seg button[aria-pressed="true"] { background: #dfe5ff; color: #141a44; font-weight: 600; }
+.c-constellation .cst-horizon [data-place] { display: flex; align-items: center; gap: 7px; height: 38px; padding: 0 11px; border-radius: 10px; font-size: 13px; color: #d7ddfa; transition: background-color 140ms ease; }
+.c-constellation .cst-horizon .ic { width: 40px; height: 40px; border-radius: 20px; display: grid; place-items: center; margin-left: 4px; }
+.c-constellation .cst-horizon button:hover:not([aria-pressed="true"]) { background: rgba(170, 185, 255, 0.13); }
+.c-constellation .cst-horizon button:active { transform: scale(0.97); }
+
+/* ---------- one entrance (pointer open only): the stars come out ---------- */
+#start.anim .c-constellation:not(.settled) .cst-sky { animation: cst-sky-in 300ms var(--ease-out); }
+#start.anim .c-constellation:not(.settled) .cst-moonwrap { animation: cst-moon-in 300ms var(--ease-out); }
+@keyframes cst-sky-in { from { opacity: 0; transform: scale(1.03); filter: blur(4px); } }
+@keyframes cst-moon-in { from { opacity: 0; transform: translateY(14px); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .c-constellation .cst-dust .tw, .c-constellation .star .glow, .c-constellation .orbit, .c-constellation .cst-phone { animation: none; }
+  .c-constellation .ringing .pulse { animation: none; opacity: 1; transform: scale(1.12); }
+  #start.anim .c-constellation .cst-sky, #start.anim .c-constellation .cst-moonwrap { animation: none; }
+}

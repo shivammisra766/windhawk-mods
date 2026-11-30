@@ -1,10 +1,10 @@
 # Excludes browsers and Chromium/Electron apps from local@translucent-windows: its GetSysColor hook hands them a dark
 # palette (WindowText 240,240,240), which Chromium uses for autofilled field text on its light-blue highlight, so the
 # text becomes invisible. Only processes started afterwards are affected. Run elevated.
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-translucent-browsers.reg
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-translucent-browsers.reg
 $out = "$PSScriptRoot\install-translucent-browser-exclude-result.txt"
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-translucent-browsers.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-translucent-browsers.reg" /y | Out-Null
   $key = 'HKLM:\SOFTWARE\Windhawk\Engine\Mods\local@translucent-windows'
   $cur = (Get-ItemProperty $key).Exclude
   $add = 'msedge.exe|msedgewebview2.exe|chrome.exe|brave.exe|firefox.exe|opera.exe|vivaldi.exe|Code.exe|claude.exe|electron.exe|Discord.exe|slack.exe|Spotify.exe|WhatsApp*.exe'

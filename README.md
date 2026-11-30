@@ -55,4 +55,4 @@ Data: `D:\lookup\wordnet.tsv`, made by `python -I radial\build-wordnet.py <WordN
 3. My mods: either open Windhawk, create a new mod, paste the `.wh.cpp` and compile; or build with the `build-*.ps1` scripts and install with the matching `install-*.ps1`. Tool mods (`top-bar`, `parallax-wallpaper-idle`) need both 32 and 64-bit DLLs because `windhawk.exe` is 32-bit.
 4. Icons: copy `installed/icon-theme-macos` somewhere and point `icon-resource-redirect`'s `themePaths[0]` at its `theme.ini`.
 
-Known limits: the scripts still use this machine's paths (`D:\backups\windhawk-2026-11-06`, `C:\Users\shiva`); edit them or run from the same layout. `taskbar-icon-size` values must match the taskbar theme. Never hide tray parts with `Visibility=Collapsed` (it caused Explorer crash loops at login).
+Known limits: the scripts still use this machine's paths (`D:\Computer_Science\projects\windhawk-mods`, `C:\Users\shiva`); edit them or run from the same layout. `taskbar-icon-size` values must match the taskbar theme. Never hide tray parts with `Visibility=Collapsed` (it caused Explorer crash loops at login).

@@ -14,7 +14,7 @@ Does not run ie4uinit (user-level; run it yourself afterwards).
 Log: test-macos-icons-result.txt next to this script.
 #>
 param(
-    [string]$ThemeDir = 'D:\backups\windhawk-2026-11-06\icon-theme-macos',
+    [string]$ThemeDir = 'D:\Computer_Science\projects\windhawk-mods\icon-theme-macos',
     [string]$ThemeIni = 'theme-minimal.ini',
     [int]$WaitSeconds = 30
 )
@@ -31,7 +31,7 @@ if (Select-String -LiteralPath $themePath -Pattern '^[^;]*\\explorer\.exe=' -Qui
 Log "=== test start: $themePath"
 Log ("entries: " + ((Get-Content $themePath | Where-Object { $_ -match '=' -and $_ -notmatch '^;' }) -join ' | '))
 
-$backup = "D:\backups\windhawk-2026-11-06\icons-test-backup-$(Get-Date -Format yyyyMMdd-HHmmss).reg"
+$backup = "D:\Computer_Science\projects\windhawk-mods\icons-test-backup-$(Get-Date -Format yyyyMMdd-HHmmss).reg"
 & reg.exe export 'HKLM\SOFTWARE\Windhawk\Engine\Mods' $backup /y | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'reg export failed; nothing changed.' }
 Log "backup: $backup"

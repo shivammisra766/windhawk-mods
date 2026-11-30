@@ -1,5 +1,5 @@
 import os
-os.chdir(r'D:\backups\windhawk-2026-11-06\src')
+os.chdir(r'D:\Computer_Science\projects\windhawk-mods')
 p = 'radial-window-switcher.wh.cpp'
 s = open(p, encoding='utf-8').read()
 inc = open(r'radial\touchpad.inc', encoding='utf-8').read()

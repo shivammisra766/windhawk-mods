@@ -8,7 +8,7 @@ $log = New-Object System.Collections.Generic.List[string]
 try {
   $id = 'local@file-explorer-styler'; $ver = '1.7.2.2'; $serial = '950004'; $dll = "$($id)_$($ver)_$serial.dll"
   if (-not (Test-Path "$s\build\64\$dll")) { throw "missing build\64\$dll" }
-  $backup = 'D:\backups\windhawk-2026-11-06\windhawk-hklm-before-styler-1.7.2.2.reg'
+  $backup = 'D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-styler-1.7.2.2.reg'
   if (-not (Test-Path $backup)) { & reg.exe export 'HKLM\SOFTWARE\Windhawk' $backup /y | Out-Null }
   $to = "C:\ProgramData\Windhawk\Engine\Mods\64\$dll"
   if (-not (Test-Path $to)) { Copy-Item "$s\build\64\$dll" $to }

@@ -3,7 +3,7 @@
 # one-shot scheduled task. No Explorer restart, no Windhawk service restart.
 # The bar build also carries the island, alerts/media and panels.inc work of this round: build it once, after
 # every bar unit is done (build-bar.ps1, full build), then run this.
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-bar-round1.reg, then restart the bar the
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-bar-round1.reg, then restart the bar the
 # same way (the 4.12 DLL stays in Engine\Mods\32|64).
 $s = $PSScriptRoot
 $out = "$s\install-bar-round1-result.txt"
@@ -13,7 +13,7 @@ try {
   $id = 'local@top-bar'; $ver = '4.13'; $serial = '300053'; $dll = "$($id)_$($ver)_$serial.dll"
   foreach ($a in '32', '64') { if (-not (Test-Path "$s\build\$a\$dll")) { throw "missing build\${a}\${dll} (run build-bar.ps1 first)" } }
 
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-bar-round1.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-bar-round1.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $log.Add("backup: windhawk-hklm-before-bar-round1.reg")
 

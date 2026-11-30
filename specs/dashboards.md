@@ -2,7 +2,7 @@
 
 Scope: the pages shown when the island expands (idle, calendar, weather, hardware, focus timer, shelf) and Dropshelf-style drops across the bar.
 
-"Old" line numbers refer to `C:\ProgramData\Windhawk\ModsSource\dynamic-island-for-windows.wh.cpp`. "Bar" line numbers refer to `D:\backups\windhawk-2026-11-06\src\topbar-core.cpp` as of 2026-11-07.
+"Old" line numbers refer to `C:\ProgramData\Windhawk\ModsSource\dynamic-island-for-windows.wh.cpp`. "Bar" line numbers refer to `D:\Computer_Science\projects\windhawk-mods\topbar-core.cpp` as of 2026-11-07.
 
 Dropped, per the brief: Quick Lookup, lyrics, game overlay. Decided by the user: one fixed look with no theme options; the island expands on hover as an overlay over apps, and dashboards draw in that overlay.
 

@@ -1,5 +1,5 @@
 # settings-round1 notes
-Run `apply.ps1` elevated (parent decides when). Backup: D:\backups\windhawk-2026-11-06\windhawk-hklm-before-settings-round1.reg. Result: apply-result.txt.
+Run `apply.ps1` elevated (parent decides when). Backup: D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-settings-round1.reg. Result: apply-result.txt.
 Live HKLM was the source of truth (the installed\settings *.reg exports are stale for panel-split, tray-bridge, radial, hot-corners).
 
 | mod | setting | old | new |

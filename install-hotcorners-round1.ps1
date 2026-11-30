@@ -1,13 +1,13 @@
 # Round 1: local@hot-corners 1.1 serial 900002: the per-fire Wh_Log line removed and Windhawk logging set off
 # Run elevated. No Explorer kill, no service restart; only the hot-corners tool process is restarted.
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-hot-corners-round1.reg, then
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-hot-corners-round1.reg, then
 # restart the hot-corners tool process the same way.
 $ErrorActionPreference = 'Stop'
 $s = $PSScriptRoot
 $out = "$s\install-hotcorners-round1-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-hot-corners-round1.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-hot-corners-round1.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $id = 'local@hot-corners'; $ver = '1.1'; $serial = '900002'; $dll = "$($id)_$($ver)_$serial.dll"
   foreach ($a in '32', '64') { if (-not (Test-Path "$s\build\$a\$dll")) { throw "missing build\$a\$dll" } }

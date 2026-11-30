@@ -1,6 +1,6 @@
 # Opens N File Explorer windows in the main Explorer, browses a few folders in each, closes them,
 # and logs the shell Explorer's private memory. Run as the signed-in user (not from a sandboxed shell).
-param([int]$Windows = 6, [string]$Out = 'D:\backups\windhawk-2026-11-06\fe-leak-test.txt', [string]$Tag = '')
+param([int]$Windows = 6, [string]$Out = 'D:\Computer_Science\projects\windhawk-mods\fe-leak-test.txt', [string]$Tag = '')
 Add-Type -Namespace X -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);'
 $log = New-Object System.Collections.Generic.List[string]
 function Shell { Get-Process explorer | Sort-Object StartTime | Select-Object -First 1 }

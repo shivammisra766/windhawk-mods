@@ -2,13 +2,13 @@
 # pages, explanation card) and local@taskbar-dock-seelen-wave 1.9.4 (100009) -> 1.9.5 (100010) (writes the taskbar
 # layout to %TEMP%\dock-layout.txt once per load, to find the empty slot on the dock's right).
 # Run elevated. No Explorer restart: Windhawk reloads both mods in place on the LibraryFileName change.
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-lookup-images-dock-1.9.5.reg
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-lookup-images-dock-1.9.5.reg
 $ErrorActionPreference = 'Stop'
 $s = $PSScriptRoot
 $out = "$s\install-lookup-images-dock-1.9.5-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-lookup-images-dock-1.9.5.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-lookup-images-dock-1.9.5.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $stamp = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 

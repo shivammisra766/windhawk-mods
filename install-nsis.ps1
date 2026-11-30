@@ -3,7 +3,7 @@
 $s = $PSScriptRoot
 $out = "$s\install-nsis-result.txt"
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-dark-nsis.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-dark-nsis.reg" /y | Out-Null
   $id = 'local@dark-nsis-installers'; $ver = '1.0'; $serial = '710001'; $dll = "$($id)_$($ver)_$serial.dll"
   foreach ($a in '32', '64') { Copy-Item "$s\build\$a\$dll" "C:\ProgramData\Windhawk\Engine\Mods\$a\$dll" -Force }
   Copy-Item "$s\$id.wh.cpp" "C:\ProgramData\Windhawk\ModsSource\$id.wh.cpp" -Force

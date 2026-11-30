@@ -7,13 +7,13 @@
 #
 # Undo:
 #  - Full-dump key and mod logging:
-#      reg import D:\backups\windhawk-2026-11-06\localdumps-before-cleanup.reg
-#      reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-cleanup.reg
+#      reg import D:\Computer_Science\projects\windhawk-mods\localdumps-before-cleanup.reg
+#      reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-cleanup.reg
 #    (elevated). The Windhawk import restores LoggingEnabled=1 but also the OLD SettingsChangeTime,
 #    so running mods will not notice; bump SettingsChangeTime on each mod key (or restart Windhawk).
 #  - The deleted .dmp files and the full\ folder cannot be restored (they were only crash evidence).
 $ErrorActionPreference = 'Stop'
-$backup = 'D:\backups\windhawk-2026-11-06'
+$backup = 'D:\Computer_Science\projects\windhawk-mods'
 $out = "$PSScriptRoot\install-cleanup-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 function Add-Log([string]$line) { $log.Add($line); Write-Host $line }

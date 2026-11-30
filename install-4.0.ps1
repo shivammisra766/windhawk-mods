@@ -3,7 +3,7 @@
 $s = $PSScriptRoot
 $out = "$s\install-4.0-result.txt"
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-4.0.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-4.0.reg" /y | Out-Null
   & "$s\install-bar.ps1"
   $mod = 'SOFTWARE\Windhawk\Engine\Mods\windows-11-taskbar-styler'
   $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("$mod\Settings", $true)

@@ -1,6 +1,6 @@
 # Settings round 1. Run ELEVATED. Backs up HKLM\SOFTWARE\Windhawk first, then sets values.
 $ErrorActionPreference = 'Stop'
-$backup = 'D:\backups\windhawk-2026-11-06\windhawk-hklm-before-settings-round1.reg'
+$backup = 'D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-settings-round1.reg'
 $resultFile = Join-Path $PSScriptRoot 'apply-result.txt'
 $log = New-Object System.Collections.Generic.List[string]
 function Say($m){ $log.Add($m); Write-Host $m }

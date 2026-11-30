@@ -1,6 +1,6 @@
 # Appends one row of Explorer resource usage to explorer-trend.csv.
 # Read-only: only queries process counters. Run hourly by the "ExplorerTrend" scheduled task.
-$csv = 'D:\backups\windhawk-2026-11-06\explorer-trend.csv'
+$csv = 'D:\Computer_Science\projects\windhawk-mods\explorer-trend.csv'
 Add-Type -Namespace ET -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern uint GetGuiResources(System.IntPtr h, uint f);
 [DllImport("kernel32.dll")] public static extern System.IntPtr OpenProcess(uint a, bool i, int pid);

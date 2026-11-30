@@ -3,7 +3,7 @@
 # Round PH: installs local@start-phone 1.0 (serial 900200) for StartMenuExperienceHost.exe and DISABLES the spike
 # local@start-phone-spike. NOT RUN by the agent that wrote it. Run elevated. No Explorer/Start host kill: Windhawk
 # loads the new DLL on the LibraryFileName change (or the next time the Start host starts).
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-start-phone.reg
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-start-phone.reg
 #       or .\install-start-phone.ps1 -Remove   (disables local@start-phone, re-enables nothing)
 param([switch]$Remove)
 $ErrorActionPreference = 'Stop'
@@ -11,7 +11,7 @@ $s = $PSScriptRoot
 $out = "$s\install-start-phone-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-start-phone.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-start-phone.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $now = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $id = 'local@start-phone'; $ver = '1.0.1'; $serial = '900201'; $dll = "$($id)_$($ver)_$serial.dll"

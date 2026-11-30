@@ -1,14 +1,14 @@
 # Dock round 1 polish: local@taskbar-dock-seelen-wave 1.9.2-seelenwave (100007) -> 1.9.3-seelenwave (100008).
 # Run elevated. No Explorer restart, no service restart: Windhawk reloads the mod in explorer.exe in place when
 # LibraryFileName changes. Settings are untouched.
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-wave-round1.reg (puts LibraryFileName back to
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-wave-round1.reg (puts LibraryFileName back to
 # the 1.9.2 DLL, which stays in ProgramData), then restore the 1.9.2 source from installed\sources if wanted.
 $s = $PSScriptRoot
 $out = "$s\install-wave-round1-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 $ErrorActionPreference = 'Stop'   # any failed copy or registry write stops the script (caught and logged below)
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-wave-round1.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-wave-round1.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
 
   $id = 'local@taskbar-dock-seelen-wave'; $ver = '1.9.3-seelenwave'; $serial = '100008'; $dll = "$($id)_$($ver)_$serial.dll"

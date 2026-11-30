@@ -4,7 +4,7 @@ Research only; nothing was changed, run or shown on screen. Checked 2026-11-07 o
 
 Line references:
 - `OLD:n` is `C:\ProgramData\Windhawk\ModsSource\dynamic-island-for-windows.wh.cpp`
-- `BAR:n` is `D:\backups\windhawk-2026-11-06\src\topbar-core.cpp`
+- `BAR:n` is `D:\Computer_Science\projects\windhawk-mods\topbar-core.cpp`
 - `STYLER:n` is `windows-11-taskbar-styler.wh.cpp`
 - `NC:n` is `windows-11-notification-center-styler.wh.cpp`
 

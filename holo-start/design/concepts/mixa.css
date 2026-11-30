@@ -1,0 +1,218 @@
+/* =========================================================
+   Holo in bloom (mix A). Island bloom's liquid shape, Holo's 3D world inside it.
+   Everything scoped under .c-mixa (plus #start.anim for the one entrance).
+   ========================================================= */
+.c-mixa {
+  --mx-bg: #0f1015;
+  --mx-cap: rgba(255, 255, 255, 0.05);
+  --mx-cap-hi: rgba(255, 255, 255, 0.09);
+  --mx-text: #eef0f8;
+  --mx-dim: #a3a9c4;
+  --mx-cobalt: #7484ff;
+  --mx-violet: #a184ff;
+  --ph-card: rgba(255, 255, 255, 0.1);
+  --ph-card-hi: rgba(255, 255, 255, 0.16);
+  --ph-dim: #a9b1d8;
+  --ph-text2: #d6dbf5;
+  --ph-accent: #b9c6ff;
+  --ph-call: rgba(116, 132, 255, 0.2);
+  --ease: cubic-bezier(0.23, 1, 0.32, 1);
+  position: relative; width: 1300px; height: 700px; margin-top: -8px; color: var(--mx-text);
+}
+.c-mixa :focus-visible { outline: 2px solid #c9d3ff; outline-offset: 2px; }
+
+/* ---------- the liquid shape: hangs from the top edge, concave fillets where it meets it ---------- */
+.c-mixa .shape { position: absolute; inset: 0 24px; background: var(--mx-bg); border-radius: 0 0 60px 60px;
+  box-shadow: 0 30px 60px -12px rgba(0, 0, 0, 0.62), 0 8px 20px rgba(0, 0, 0, 0.3), inset 0 -1px 0 rgba(255, 255, 255, 0.06); }
+.c-mixa::before, .c-mixa::after { content: ""; position: absolute; top: 0; width: 24px; height: 24px; z-index: 1; }
+.c-mixa::before { left: 0; background: radial-gradient(circle at 0 100%, transparent 23.5px, var(--mx-bg) 24px); }
+.c-mixa::after { right: 0; background: radial-gradient(circle at 100% 100%, transparent 23.5px, var(--mx-bg) 24px); }
+
+/* ---------- 3D stage: perspective lives inside the shape and is clipped by it ---------- */
+.c-mixa .stage { position: absolute; inset: 0 24px; overflow: hidden; border-radius: 0 0 60px 60px; perspective: 1400px; perspective-origin: 50% 312px; }
+.c-mixa .glow { position: absolute; inset: 0; pointer-events: none; transition: opacity 240ms var(--ease);
+  background:
+    radial-gradient(ellipse 34% 52% at 50% 44%, rgba(64, 84, 232, 0.22), transparent 70%),
+    radial-gradient(ellipse 56% 26% at 50% 100%, rgba(110, 90, 255, 0.12), transparent 75%); }
+.c-mixa .glow::after { content: ""; position: absolute; inset: 0; opacity: 0; transition: opacity 240ms var(--ease);
+  background: radial-gradient(ellipse 30% 50% at 50% 40%, rgba(110, 128, 255, 0.34), transparent 70%); }
+.c-mixa.ringing .glow::after, .c-mixa.live .glow::after { opacity: 1; }
+.c-mixa.ringing .glow::after { animation: mx-breathe 1.4s ease-in-out infinite alternate; }
+@keyframes mx-breathe { from { opacity: 0.45; } to { opacity: 1; } }
+.c-mixa .world { position: absolute; inset: 0; transform-style: preserve-3d; }
+
+/* ---------- the phone: hangs from the island, swings from its top edge ---------- */
+.c-mixa .phonepos { position: absolute; left: 50%; top: 0; width: 280px; height: 604px; margin-left: -140px; transform-style: preserve-3d; }
+.c-mixa .enter, .c-mixa .rig { position: absolute; inset: 0; transform-style: preserve-3d; }
+.c-mixa .rig { transform-origin: 50% 0; }
+/* the empty 3D wrappers (world, flow, rows, phone rig) are planes too; where a tilted face dips behind z = 0, hit
+   testing would pick them over it, so only real surfaces take pointer events */
+.c-mixa .world, .c-mixa .flow, .c-mixa .row, .c-mixa .phonepos, .c-mixa .enter, .c-mixa .rig, .c-mixa .slice { pointer-events: none; }
+.c-mixa .face, .c-mixa .tile, .c-mixa .chip { pointer-events: auto; }
+.c-mixa .slice { position: absolute; inset: 0; border-radius: 0 0 44px 44px; background: linear-gradient(135deg, #4b5276 0%, #1d2033 40%, #12141f 64%, #3d4463 100%); }
+.c-mixa .slice:nth-child(1) { background: linear-gradient(135deg, #aab4e4 0%, #454d70 30%, #181a2a 60%, #6f7aab 100%); }
+.c-mixa .slice:nth-child(7) { box-shadow: 0 36px 56px -18px rgba(0, 0, 0, 0.85); }
+.c-mixa .face { position: absolute; inset: 0; border-radius: 0 0 44px 44px; padding: 0 8px 8px; background: #040509;
+  box-shadow: inset 1.5px 0 0 rgba(205, 215, 255, 0.42), inset -1.5px 0 0 rgba(205, 215, 255, 0.42), inset 0 -1.5px 0 rgba(205, 215, 255, 0.42);
+  transition: box-shadow 220ms var(--ease); }
+.c-mixa.ringing .face, .c-mixa.live .face { box-shadow: inset 1.5px 0 0 rgba(160, 172, 255, 0.85), inset -1.5px 0 0 rgba(160, 172, 255, 0.85), inset 0 -1.5px 0 rgba(160, 172, 255, 0.85), 0 22px 50px -12px rgba(98, 84, 255, 0.55); }
+.c-mixa .screen { position: relative; height: 100%; border-radius: 0 0 37px 37px; overflow: hidden; display: flex; flex-direction: column; gap: 10px; padding: 8px 12px 8px;
+  background: linear-gradient(180deg, rgba(6, 8, 30, 0.72), rgba(6, 8, 30, 0.9) 50%), url("../wallpaper.jpg") 66% 40% / 980px auto; }
+.c-mixa .gloss { position: absolute; inset: 0; border-radius: 0 0 44px 44px; pointer-events: none;
+  background: linear-gradient(115deg, transparent 32%, rgba(220, 228, 255, 0.06) 44%, rgba(220, 228, 255, 0.015) 52%, transparent 60%);
+  background-size: 200% 200%; background-position: calc(50% - var(--gx, 0) * 40%) calc(50% + var(--gy, 0) * 30%); }
+
+/* the phone's island: 150 x 34 at top 8, exactly where the bar's island was */
+.c-mixa .isl { position: relative; align-self: center; height: 34px; min-width: 150px; padding: 0 16px; border-radius: 17px; background: #000; display: flex; align-items: center; justify-content: center; gap: 8px;
+  font: 600 13px var(--font); font-variant-numeric: tabular-nums; color: #e8e8e8; flex: none; transition: min-width 240ms var(--ease); }
+.c-mixa .isl .st { display: grid; place-items: center; }
+.c-mixa .isl svg { width: 14px; height: 14px; color: var(--mx-violet); }
+.c-mixa .isl .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--mx-cobalt); }
+.c-mixa .isl .sub { color: #b9c1ff; font-weight: 500; }
+.c-mixa .isl.live, .c-mixa .isl.ring { min-width: 200px; }
+.c-mixa .isl.live { box-shadow: 0 6px 18px -4px rgba(116, 132, 255, 0.55); }
+.c-mixa .isl.ring .dot { background: var(--ok); }
+.c-mixa .isl.ring::after { content: ""; position: absolute; inset: -2px; border-radius: 19px; border: 1.5px solid var(--mx-violet); animation: mx-pulse 1.4s var(--ease) infinite; pointer-events: none; }
+@keyframes mx-pulse { from { opacity: 0.9; transform: scale(1); } to { opacity: 0; transform: scale(1.08, 1.4); } }
+
+.c-mixa .ph-h { display: flex; align-items: baseline; justify-content: space-between; padding: 6px 6px 0; }
+.c-mixa .ph-h b { font: 600 22px/1.1 var(--font-display); letter-spacing: -0.02em; }
+.c-mixa .ph-h .bat { display: inline-flex; align-items: center; gap: 2px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--ph-text2); }
+.c-mixa .ph-h .bat svg { width: 14px; height: 14px; color: #8ee6b8; }
+.c-mixa .ph-link { display: flex; align-items: center; gap: 7px; margin-top: -6px; padding: 0 6px; font-size: 12.5px; color: var(--ph-text2); }
+.c-mixa .ph-link .ld { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
+.c-mixa .ph-link .dt { margin-left: auto; color: var(--ph-dim); white-space: nowrap; }
+.c-mixa.reconnecting .ph-link .ld { background: var(--warn); animation: mx-blink 1.2s ease-in-out infinite alternate; }
+.c-mixa.offline .ph-link .ld { background: #6c7088; }
+.c-mixa.offline .ph-link .dt { display: none; }
+@keyframes mx-blink { to { opacity: 0.3; } }
+
+.c-mixa .mx-call { display: flex; align-items: center; gap: 8px; padding: 10px 10px 10px 14px; border-radius: 22px; background: var(--ph-call); box-shadow: inset 0 0 0 1px rgba(150, 160, 255, 0.36); flex: none; }
+.c-mixa .mx-call .who { flex: 1; min-width: 0; }
+.c-mixa .mx-call .who b { display: block; font-size: 14.5px; }
+.c-mixa .mx-call .who span { font-size: 12px; color: var(--ph-text2); }
+.c-mixa .mx-call button { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; transition: filter 120ms ease; }
+/* press feedback inside the 3D phone dims instead of scaling: a transformed child of the tilted face breaks Chromium's
+   hit testing mid-press, so the click lands on the card behind (the native app has no such limit) */
+.c-mixa .mx-call button:active, .c-mixa .mx-ctl button:active .o, .c-mixa .ph-notif .acts button:active, .c-mixa .seg button:active, .c-mixa .clear:active { filter: brightness(0.82); }
+.c-mixa .mx-call .ans { background: var(--ok); color: #06140d; }
+.c-mixa .mx-call .rej { background: var(--bad); color: #fff; }
+
+.c-mixa .mx-ctl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; flex: none; }
+.c-mixa .mx-ctl button { display: flex; flex-direction: column; align-items: center; gap: 5px; font-size: 12px; line-height: 1.2; color: var(--ph-text2); text-align: center; border-radius: 12px; padding: 2px 0; }
+.c-mixa .mx-ctl .o { width: 42px; height: 42px; border-radius: 50%; display: grid; place-items: center; background: var(--ph-card); color: #e3e6f6;
+  transition: background-color 160ms var(--ease); }
+.c-mixa .mx-ctl button:hover .o { background: var(--ph-card-hi); }
+.c-mixa .mx-ctl button[aria-pressed="true"] .o { background: var(--mx-violet); color: #140b33; box-shadow: 0 4px 14px -2px rgba(161, 132, 255, 0.55); }
+.c-mixa .mx-ctl button[aria-pressed="true"] { color: #fff; }
+
+.c-mixa .mx-tabs { display: flex; align-items: center; justify-content: space-between; flex: none; }
+.c-mixa .seg { display: inline-flex; padding: 3px; gap: 2px; border-radius: 17px; background: rgba(0, 0, 0, 0.36); }
+.c-mixa .seg button { height: 28px; padding: 0 12px; border-radius: 14px; font-size: 12.5px; color: var(--ph-text2); display: inline-flex; align-items: center; gap: 6px;
+  transition: background-color 160ms var(--ease), color 160ms var(--ease); }
+.c-mixa .seg button:hover { color: #fff; }
+.c-mixa .seg button[aria-selected="true"] { background: rgba(255, 255, 255, 0.16); color: #fff; font-weight: 600; }
+.c-mixa .seg i { font-style: normal; font-size: 12px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--mx-cobalt); color: #0b0e2a; font-weight: 700; display: inline-grid; place-items: center; }
+.c-mixa .clear { font-size: 12.5px; color: #c4cbff; padding: 6px 8px; border-radius: 14px; transition: background-color 160ms var(--ease); }
+.c-mixa .clear:hover { background: var(--ph-card); }
+.c-mixa .mx-off { font-size: 12px; line-height: 1.4; color: #ecdcb4; padding: 8px 12px; border-radius: 14px; background: rgba(255, 181, 71, 0.12); flex: none; }
+.c-mixa .stack { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; margin: 0 -4px; padding: 0 4px 16px; scrollbar-color: rgba(200, 210, 255, 0.25) transparent;
+  -webkit-mask-image: linear-gradient(#000 calc(100% - 22px), transparent); mask-image: linear-gradient(#000 calc(100% - 22px), transparent); }
+.c-mixa .stack.off { opacity: 0.5; }
+.c-mixa .ph-notif { background: rgba(255, 255, 255, 0.1); border-radius: 16px; flex: none; }
+.c-mixa .ph-notif .meta, .c-mixa .ph-notif .sent, .c-mixa .ph-notif .acts button { font-size: 12px; }
+.c-mixa .ph-notif .acts button { border-radius: 12px; transition: background-color 160ms var(--ease); }
+.c-mixa .ph-apps { grid-template-columns: repeat(4, 1fr); gap: 14px 2px; padding-top: 4px; }
+.c-mixa .ph-apps button { font-size: 12px; }
+.c-mixa .ph-apps .mono { width: 44px; height: 44px; border-radius: 22px; font-size: 16px; }
+.c-mixa .ph-empty { font-size: 12.5px; color: var(--ph-text2); padding: 18px 6px; text-align: center; }
+.c-mixa .ph-foot { display: flex; flex-direction: column; align-items: center; gap: 6px; flex: none; }
+.c-mixa .synthetic { font-size: 12px; color: #9aa1c6; }
+.c-mixa .ph-foot .home { width: 96px; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.4); }
+
+/* ---------- the wings: one drum of glass tiles, pinned first then A-Z ---------- */
+.c-mixa .flow { position: absolute; left: 50%; top: 312px; width: 0; height: 0; transform-style: preserve-3d; }
+.c-mixa .row { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-style: preserve-3d; transform-origin: 0 0 -40px; --o: 1; }
+.c-mixa .tile, .c-mixa .chip, .c-mixa .hd { position: absolute; opacity: var(--o); }
+.c-mixa .tile {
+  width: 104px; height: 100px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 13px 6px 8px; border-radius: 16px;
+  background: linear-gradient(165deg, rgba(150, 166, 255, 0.13), rgba(90, 106, 226, 0.045));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 0 0 1px rgba(170, 184, 255, 0.11);
+  font-size: 12.5px; line-height: 1.25; color: #e6e9fb; text-align: center;
+  transition: background-color 180ms var(--ease), box-shadow 180ms var(--ease), scale 160ms var(--ease);
+}
+.c-mixa .tile img { width: 40px; height: 40px; flex: none; transition: transform 180ms var(--ease); }
+.c-mixa .tile span { max-width: 100%; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.c-mixa .tile.lib { width: 84px; height: 92px; gap: 6px; padding: 12px 4px 6px; border-radius: 14px; font-size: 12px; line-height: 1.22; }
+.c-mixa .tile.lib img { width: 32px; height: 32px; }
+.c-mixa .tile:hover, .c-mixa .tile:focus-visible {
+  background: linear-gradient(165deg, rgba(150, 168, 255, 0.26), rgba(100, 120, 240, 0.12)); outline: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 0 0 1px rgba(190, 202, 255, 0.36), 0 14px 26px -10px rgba(84, 104, 255, 0.55);
+}
+.c-mixa .tile:focus-visible { box-shadow: inset 0 0 0 2px #dfe5ff, 0 14px 26px -10px rgba(84, 104, 255, 0.6); }
+.c-mixa .tile:hover img { transform: translateY(-2px); }
+.c-mixa .tile:active { scale: 0.97; }
+.c-mixa .tile:disabled { pointer-events: none; }
+
+.c-mixa .chip {
+  width: 84px; height: 92px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; border-radius: 14px;
+  background: linear-gradient(165deg, rgba(120, 136, 255, 0.3), rgba(80, 96, 230, 0.12));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 0 0 1px rgba(170, 184, 255, 0.28);
+}
+.c-mixa .chip b { font: 600 34px/1 var(--font-display); color: #fff; }
+.c-mixa .chip span { font-size: 12px; color: #d6dbf5; }
+.c-mixa .chip.hit { animation: mx-hit 900ms var(--ease); }
+@keyframes mx-hit { from { box-shadow: inset 0 0 0 2px #fff, 0 16px 34px -6px rgba(120, 138, 255, 0.7); } }
+
+.c-mixa .hd { left: -150px; top: -20px; width: 300px; height: 40px; display: flex; align-items: center; justify-content: center; gap: 12px; }
+.c-mixa .hd b { font: 600 17px var(--font-display); color: #fff; }
+.c-mixa .hd span { font-size: 13px; color: #c7cdee; }
+.c-mixa .hd::before, .c-mixa .hd::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, transparent, rgba(170, 184, 255, 0.3), transparent); }
+
+/* ---------- A-Z rail: a capsule inside the shape's right shoulder ---------- */
+.c-mixa .rail { position: absolute; right: 26px; top: 340px; transform: translateY(-50%); display: flex; flex-direction: column; gap: 1px; padding: 6px 4px; border-radius: 19px; background: var(--mx-cap); }
+.c-mixa .rail button { width: 32px; height: 18px; border-radius: 9px; font: 600 12px/1 var(--font-display); color: #c3c8de; transition: background-color 140ms var(--ease), color 140ms var(--ease); }
+.c-mixa .rail button:hover:not(:disabled) { background: var(--mx-cap-hi); color: #fff; }
+.c-mixa .rail button.on { background: #4d5cf0; color: #fff; }
+.c-mixa .rail button:disabled { color: rgba(255, 255, 255, 0.22); cursor: default; }
+.c-mixa .rail .all { height: 40px; margin-bottom: 4px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; line-height: 1.1; background: var(--mx-cap-hi); border-radius: 15px; }
+.c-mixa .rail .all b { font-size: 12px; color: #fff; }
+
+/* ---------- console under the phone: account, places, power ---------- */
+.c-mixa .console { position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex; align-items: center; gap: 2px; padding: 4px; border-radius: 26px; background: #000;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07); }
+.c-mixa .console .me { display: flex; align-items: center; gap: 9px; height: 40px; padding: 0 12px 0 4px; border-radius: 20px; font-size: 13px; }
+.c-mixa .console .me i { width: 32px; height: 32px; border-radius: 50%; background: linear-gradient(135deg, #7d8cff, #6a3fd6); color: #fff; display: grid; place-items: center; font-style: normal; font-weight: 700; }
+.c-mixa .console .ic { width: 40px; height: 40px; border-radius: 20px; display: grid; place-items: center; color: #cfd4ec; }
+.c-mixa .console .ic:hover, .c-mixa .console .me:hover { background: var(--mx-cap-hi); }
+.c-mixa .console button { transition: background-color 140ms var(--ease), transform 140ms var(--ease); }
+.c-mixa .console button:active { transform: scale(0.96); }
+.c-mixa .console .sep { width: 1px; height: 22px; margin: 0 4px; background: rgba(255, 255, 255, 0.12); }
+
+/* smaller screens: the bloom shrinks from the top edge so the dock stays clear */
+@media (max-height: 820px) { .c-mixa { transform-origin: 50% 0; scale: 0.86; } .c-mixa .isl { transform-origin: 50% -8px; scale: 1.163; } }
+@media (min-height: 1000px) { .c-mixa { transform-origin: 50% 0; scale: 1.14; } .c-mixa .isl { transform-origin: 50% -8px; scale: 0.877; } }
+
+/* ---------- entrance: the bar's pill (150 x 34 at top 8) morphs into the shape; keyboard open skips this ---------- */
+#start.anim .c-mixa { animation: mx-morph 300ms var(--ease); }
+#start.anim .c-mixa .enter { animation: mx-drop 280ms 30ms var(--ease) backwards; }
+#start.anim .c-mixa .tile, #start.anim .c-mixa .chip { animation: mx-wing 230ms var(--ease) backwards; animation-delay: calc(70ms + var(--d) * 22ms); }
+#start.anim .c-mixa .rail, #start.anim .c-mixa .console, #start.anim .c-mixa .hd { animation: mx-fade 220ms 90ms var(--ease) backwards; }
+@keyframes mx-morph {
+  from { clip-path: inset(8px 575px 658px 575px round 17px); }
+  to { clip-path: inset(0px -40px -80px -40px round 0px); }
+}
+@keyframes mx-drop { from { opacity: 0; transform: translateY(-40px) rotateX(-6deg); } }
+@keyframes mx-wing { from { opacity: 0; translate: 0 0 -160px; } }
+@keyframes mx-fade { from { opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  #start.anim .c-mixa { animation: mx-fade 140ms ease; }
+  #start.anim .c-mixa .enter, #start.anim .c-mixa .tile, #start.anim .c-mixa .chip, #start.anim .c-mixa .rail, #start.anim .c-mixa .console, #start.anim .c-mixa .hd { animation: none; }
+  .c-mixa .isl.ring::after { animation: none; opacity: 0.7; }
+  .c-mixa.ringing .glow::after { animation: none; }
+  .c-mixa.reconnecting .ph-link .ld { animation: none; }
+  .c-mixa .chip.hit { animation: none; }
+  .c-mixa .tile:hover img { transform: none; }
+}
+.c-mixa .ph-apps button:active .mono { transform: none; filter: brightness(0.82); }

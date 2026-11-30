@@ -1,14 +1,14 @@
 ﻿# Dock round 1 polish: local@taskbar-dock-seelen-wave 1.9.3-seelenwave (100008) -> 1.9.4-seelenwave (100009): click handler really removed on unload.
 # Run elevated. No Explorer restart, no service restart: Windhawk reloads the mod in explorer.exe in place when
 # LibraryFileName changes. Settings are untouched.
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-wave-1.9.4.reg (puts LibraryFileName back to
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-wave-1.9.4.reg (puts LibraryFileName back to
 # the 1.9.3 DLL, which stays in ProgramData), then restore the 1.9.3 source from git if wanted.
 $s = $PSScriptRoot
 $out = "$s\install-wave-1.9.4-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 $ErrorActionPreference = 'Stop'   # any failed copy or registry write stops the script (caught and logged below)
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-wave-1.9.4.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-wave-1.9.4.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
 
   $id = 'local@taskbar-dock-seelen-wave'; $ver = '1.9.4-seelenwave'; $serial = '100009'; $dll = "$($id)_$($ver)_$serial.dll"

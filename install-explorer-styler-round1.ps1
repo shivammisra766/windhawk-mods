@@ -44,7 +44,7 @@ function Stamp($key) { $key.SetValue('SettingsChangeTime', [int][DateTimeOffset]
 
 try {
   if (-not [Environment]::Is64BitProcess) { throw 'run from 64-bit PowerShell (Explorer module lists are unreadable from 32-bit)' }
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-explorer-styler-round1.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-explorer-styler-round1.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $id = 'local@file-explorer-styler'; $ver = '1.7.2.1'; $serial = '950001'; $dll = "$($id)_$($ver)_$serial.dll"
   $orig = 'windows-11-file-explorer-styler'

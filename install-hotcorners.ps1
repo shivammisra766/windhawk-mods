@@ -3,7 +3,7 @@
 $s = $PSScriptRoot
 $out = "$s\install-hotcorners-result.txt"
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-hotcorners.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-hotcorners.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $id = 'local@hot-corners'; $ver = '1.0'; $serial = '900001'; $dll = "$($id)_$($ver)_$serial.dll"
   foreach ($a in '32', '64') { Copy-Item "$s\build\$a\$dll" "C:\ProgramData\Windhawk\Engine\Mods\$a\$dll" -Force }

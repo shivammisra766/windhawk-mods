@@ -1,12 +1,12 @@
 # Volume/brightness fix: tray-bridge 1.12 (hooks the native popup from the start instead of giving up after
 # 10 minutes) and bar 4.12 (slider follows volume steps live, brightness read in a short burst). Run elevated.
 # No Explorer restart: Windhawk reloads tray-bridge in place when LibraryFileName changes.
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-osd-levels.reg, then restart the bar.
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-osd-levels.reg, then restart the bar.
 $s = $PSScriptRoot
 $out = "$s\install-osd-levels-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-osd-levels.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-osd-levels.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
 
   # tray-bridge (explorer.exe, 64-bit)

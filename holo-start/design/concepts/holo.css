@@ -1,0 +1,188 @@
+/* =========================================================
+   Holo phone: spatial Start, a 3D phone with apps in depth
+   ========================================================= */
+.c-holo {
+  --ph-card: rgba(255, 255, 255, 0.1); --ph-card-hi: rgba(255, 255, 255, 0.16); --ph-dim: #a3acd6; --ph-text2: #d6dbf5; --ph-accent: #b9c6ff; --ph-call: rgba(70, 209, 154, 0.2);
+  --ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --move: 320ms;
+  position: absolute; inset: 0; overflow: hidden; color: #eef1ff;
+}
+
+/* ---------- space ---------- */
+.c-holo .space {
+  position: absolute; inset: 0;
+  background:
+    radial-gradient(ellipse 46% 52% at 50% 42%, rgba(52, 78, 214, 0.42), transparent 70%),
+    radial-gradient(ellipse 120% 90% at 50% 40%, rgba(12, 20, 86, 0.8), rgba(4, 7, 34, 0.95) 75%);
+  backdrop-filter: blur(26px) saturate(1.25);
+}
+.c-holo .floor {
+  position: absolute; left: 50%; bottom: 40px; width: 1240px; height: 300px; transform: translateX(-50%);
+  background: radial-gradient(ellipse 50% 42% at 50% 55%, rgba(120, 140, 255, 0.2), rgba(80, 100, 230, 0.06) 60%, transparent 75%);
+}
+
+/* ---------- 3D stage ---------- */
+.c-holo .stage { position: absolute; inset: 0; perspective: 1200px; perspective-origin: 50% 44%; }
+.c-holo .world { position: absolute; inset: 0; transform-style: preserve-3d; }
+
+/* ---------- the phone ---------- */
+.c-holo .phonepos {
+  position: absolute; left: 50%; top: 92px; width: 292px; height: 574px; margin-left: -146px;
+  transform-style: preserve-3d; transition: transform var(--move) var(--ease);
+}
+.c-holo .enter, .c-holo .rig { position: absolute; inset: 0; transform-style: preserve-3d; }
+.c-holo .slice {
+  position: absolute; inset: 0; border-radius: 46px;
+  background: linear-gradient(135deg, #5b6386 0%, #23273c 38%, #151827 62%, #464d6c 100%);
+}
+.c-holo .slice:nth-child(1) { background: linear-gradient(135deg, #b9c3ec 0%, #4d5577 30%, #1b1e30 60%, #7d88b8 100%); }
+.c-holo .slice:nth-child(8) { box-shadow: 0 40px 60px -20px rgba(0, 0, 18, 0.7); }
+.c-holo .face {
+  position: absolute; inset: 0; border-radius: 46px; padding: 9px; background: #04050b;
+  box-shadow: inset 0 0 0 1.5px rgba(205, 215, 255, 0.5), inset 0 0 0 3px #0a0c18;
+}
+.c-holo .screen {
+  position: relative; height: 100%; border-radius: 38px; overflow: hidden; display: flex; flex-direction: column; gap: 8px; padding: 12px 12px 10px;
+  background: linear-gradient(180deg, rgba(8, 12, 48, 0.5), rgba(6, 9, 40, 0.9) 55%), url("../wallpaper.jpg") 68% 40% / 980px auto;
+}
+.c-holo .gloss {
+  position: absolute; inset: 0; border-radius: 46px; pointer-events: none;
+  background: linear-gradient(115deg, transparent 32%, rgba(220, 228, 255, 0.07) 44%, rgba(220, 228, 255, 0.02) 52%, transparent 60%);
+  background-size: 200% 200%; background-position: calc(50% - var(--gx, 0) * 40%) calc(50% + var(--gy, 0) * 30%);
+}
+.c-holo .reflect {
+  position: absolute; left: 7%; right: 7%; top: calc(100% + 8px); height: 74px; border-radius: 40px 40px 0 0; pointer-events: none;
+  background: linear-gradient(180deg, rgba(150, 168, 255, 0.24), rgba(90, 110, 230, 0.06) 60%, transparent);
+  filter: blur(7px); opacity: 0.8;
+}
+
+/* phone screen content */
+.c-holo .sbar { display: flex; justify-content: space-between; align-items: center; padding: 2px 10px 0; font-size: 12px; font-weight: 600; }
+.c-holo .sbar .r { display: flex; align-items: center; gap: 6px; }
+.c-holo .sbar svg.i { width: 13px; height: 13px; stroke-width: 2; }
+.c-holo .sbar .lk { padding: 1px 7px; border-radius: 8px; background: rgba(255, 181, 71, 0.22); color: #ffd79a; font-weight: 600; }
+.c-holo .sbar .lk.offline { background: rgba(255, 255, 255, 0.12); color: #d6dbf5; }
+.c-holo .clock { text-align: center; font: 600 54px/1 var(--font-display); letter-spacing: -0.03em; margin-top: 10px; }
+.c-holo .date { text-align: center; font-size: 13px; color: #d6dbf5; margin-bottom: 4px; }
+.c-holo .phtabs { display: flex; gap: 3px; padding: 3px; border-radius: 12px; background: rgba(0, 0, 0, 0.34); }
+.c-holo .phtabs button { flex: 1; padding: 6px 4px; border-radius: 9px; font-size: 12.5px; color: #d6dbf5; transition: background-color 160ms var(--ease); }
+.c-holo .phtabs button:hover { background: rgba(255, 255, 255, 0.08); }
+.c-holo .phtabs button[aria-selected="true"] { background: rgba(255, 255, 255, 0.18); color: #fff; font-weight: 600; }
+.c-holo .stack { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; margin: 0 -4px; padding: 0 4px; scrollbar-color: rgba(200, 210, 255, 0.25) transparent; }
+.c-holo .stack.off { opacity: 0.5; }
+.c-holo .ph-notif { background: rgba(255, 255, 255, 0.11); flex: none; }
+.c-holo .ph-notif .meta, .c-holo .ph-notif .acts button, .c-holo .ph-notif .sent, .c-holo .ph-acts button, .c-holo .ph-apps button, .c-holo .synthetic { font-size: 12px; }
+.c-holo .ph-notif .acts button { transition: background-color 160ms var(--ease); }
+.c-holo .ph-notif .acts button:active, .c-holo .ph-acts button:active, .c-holo .phtabs button:active { transform: scale(0.97); }
+.c-holo .ph-call { flex: none; }
+.c-holo .ph-acts button { padding: 10px 2px 8px; text-align: center; line-height: 1.2; }
+.c-holo .ph-apps { grid-template-columns: repeat(4, 1fr); gap: 12px 2px; padding-top: 4px; }
+.c-holo .synthetic { display: block; padding: 6px 4px; }
+.c-holo .clear { align-self: center; padding: 6px 12px; border-radius: 9px; font-size: 12.5px; color: #d6dbf5; }
+.c-holo .clear:hover { background: rgba(255, 255, 255, 0.08); }
+.c-holo .stat { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 12px; background: var(--ph-card); flex: none; }
+.c-holo .stat > div:first-child { flex: 1; min-width: 0; }
+.c-holo .stat b { display: block; font: 600 19px/1.15 var(--font-display); }
+.c-holo .stat span { font-size: 12px; color: var(--ph-text2); }
+.c-holo .stat .cell { width: 64px; height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.14); overflow: hidden; }
+.c-holo .stat .cell i { display: block; height: 100%; background: var(--ok); border-radius: 5px; }
+
+/* a ringing phone glows, softly */
+.c-holo.ringing .face::before {
+  content: ""; position: absolute; inset: -10px; border-radius: 54px; pointer-events: none;
+  box-shadow: 0 0 0 2px rgba(70, 209, 154, 0.55), 0 0 40px 6px rgba(70, 209, 154, 0.25);
+  animation: holo-ring 1.4s ease-in-out infinite alternate;
+}
+@keyframes holo-ring { from { opacity: 0.35; } to { opacity: 1; } }
+
+/* ---------- the wings: one drum of glass tiles curved around you, pinned first then A-Z ---------- */
+.c-holo .flow { position: absolute; left: 50%; top: 376px; width: 0; height: 0; transform-style: preserve-3d; }
+.c-holo .row { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-style: preserve-3d; transform-origin: 0 0 120px; --o: 1; }
+.c-holo .tile, .c-holo .chip, .c-holo .hd { position: absolute; opacity: var(--o); }
+.c-holo .tile {
+  width: 108px; height: 104px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 13px 6px 8px; border-radius: 16px;
+  background: linear-gradient(165deg, rgba(160, 178, 255, 0.17), rgba(96, 116, 236, 0.07));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 0 0 1px rgba(176, 190, 255, 0.14);
+  font-size: 12.5px; line-height: 1.25; color: #e8ecff; text-align: center;
+  transition: background-color 180ms var(--ease), box-shadow 180ms var(--ease), scale 160ms var(--ease);
+}
+.c-holo .tile img { width: 44px; height: 44px; flex: none; transition: transform 180ms var(--ease); }
+.c-holo .tile span { max-width: 100%; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.c-holo .tile.lib { width: 92px; height: 96px; gap: 6px; padding: 11px 5px 6px; border-radius: 14px; font-size: 12px; line-height: 1.22; }
+.c-holo .tile.lib img { width: 36px; height: 36px; }
+.c-holo .tile:hover, .c-holo .tile:focus-visible {
+  background: linear-gradient(165deg, rgba(176, 192, 255, 0.3), rgba(110, 130, 240, 0.14)); outline: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), inset 0 0 0 1px rgba(200, 212, 255, 0.4);
+}
+.c-holo .tile:focus-visible { box-shadow: inset 0 0 0 2px #dfe5ff; }
+.c-holo .tile:hover img { transform: translateY(-2px); }
+.c-holo .tile:active { scale: 0.97; }
+.c-holo .tile:disabled { pointer-events: none; }
+
+/* letter chip: a tile of tinted glass that opens each letter inside the flow */
+.c-holo .chip {
+  width: 92px; height: 96px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; border-radius: 14px;
+  background: linear-gradient(165deg, rgba(185, 198, 255, 0.34), rgba(120, 136, 250, 0.16));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), inset 0 0 0 1px rgba(205, 215, 255, 0.3);
+}
+.c-holo .chip b { font: 600 36px/1 var(--font-display); color: #fff; }
+.c-holo .chip span { font-size: 12px; color: #d6dbf5; }
+.c-holo .chip.hit { animation: holo-hit 900ms var(--ease); }
+@keyframes holo-hit { from { box-shadow: inset 0 0 0 2px #fff, 0 0 34px 6px rgba(185, 198, 255, 0.55); } }
+
+/* the "All apps" divider under the pinned rows */
+.c-holo .hd { left: -170px; top: -20px; width: 340px; height: 40px; display: flex; align-items: center; justify-content: center; gap: 12px; }
+.c-holo .hd b { font: 600 17px var(--font-display); color: #fff; }
+.c-holo .hd span { font-size: 13px; color: #c7cff5; }
+.c-holo .hd::before, .c-holo .hd::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, transparent, rgba(190, 204, 255, 0.35), transparent); }
+
+/* ---------- A-Z rail ---------- */
+.c-holo .rail {
+  position: absolute; right: 14px; top: 50%; transform: translateY(-52%); display: flex; flex-direction: column; gap: 1px; padding: 6px 4px; border-radius: 16px;
+  background: rgba(10, 16, 66, 0.6); box-shadow: inset 0 0 0 1px rgba(170, 186, 255, 0.12);
+}
+.c-holo .rail button { width: 34px; height: 21px; border-radius: 7px; font: 600 12px var(--font-display); color: #c7cff5; transition: background-color 140ms var(--ease), color 140ms var(--ease); }
+.c-holo .rail button:hover:not(:disabled) { background: rgba(190, 204, 255, 0.16); color: #fff; }
+.c-holo .rail button.on { background: rgba(185, 198, 255, 0.22); color: #fff; }
+.c-holo .rail button:disabled { color: rgba(199, 207, 245, 0.28); cursor: default; }
+.c-holo .rail .all { height: 42px; margin-bottom: 4px; display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.1; background: rgba(185, 198, 255, 0.12); }
+.c-holo .rail .all b { font-size: 12px; color: #fff; }
+
+
+/* ---------- floor console: account, places, power ---------- */
+.c-holo .console {
+  position: absolute; left: 50%; bottom: 96px; transform: translateX(-50%); display: flex; align-items: center; gap: 2px; padding: 5px 6px; border-radius: 16px;
+  background: linear-gradient(180deg, rgba(30, 42, 122, 0.82), rgba(14, 20, 74, 0.9));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 14px 30px -6px rgba(0, 0, 20, 0.6);
+}
+.c-holo .console .me { display: flex; align-items: center; gap: 9px; padding: 4px 10px 4px 4px; border-radius: 11px; font-size: 13px; }
+.c-holo .console .me i { width: 28px; height: 28px; border-radius: 50%; background: #b9c6ff; color: #121a62; display: grid; place-items: center; font-style: normal; font-weight: 700; }
+.c-holo .console .ic { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; color: #d6dbf5; }
+.c-holo .console .ic:hover, .c-holo .console .me:hover { background: rgba(190, 204, 255, 0.14); }
+.c-holo .console button { transition: background-color 140ms var(--ease), transform 140ms var(--ease); }
+.c-holo .console button:active { transform: scale(0.96); }
+.c-holo .console .sep { width: 1px; height: 22px; margin: 0 5px; background: rgba(190, 204, 255, 0.18); }
+
+/* the scene is drawn for 1536 x 864; other screens scale the stage from the top */
+@media (max-height: 780px) { .c-holo .stage { transform-origin: 50% 0; scale: 0.84; } }
+@media (min-height: 1000px) { .c-holo .stage { transform-origin: 50% 0; scale: 1.2; } }
+
+/* ---------- entrance: pointer opens only, once ---------- */
+#start.anim .c-holo:not(.settled) .enter { animation: holo-rise 320ms var(--ease) both; }
+#start.anim .c-holo:not(.settled) .tile, #start.anim .c-holo:not(.settled) .chip { animation: holo-wing 260ms var(--ease) both; animation-delay: calc(var(--d) * 30ms); }
+#start.anim .c-holo:not(.settled) .console, #start.anim .c-holo:not(.settled) .rail { animation: holo-fade 240ms var(--ease) both 60ms; }
+@keyframes holo-rise { from { transform: translate3d(0, 34px, -200px) rotateX(10deg); } }
+@keyframes holo-wing { from { opacity: 0; translate: 0 0 -180px; } }
+@keyframes holo-fade { from { opacity: 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .c-holo { --move: 0ms; }
+  #start.anim .c-holo:not(.settled) .enter, #start.anim .c-holo:not(.settled) .tile, #start.anim .c-holo:not(.settled) .chip { animation: holo-fade 160ms ease both; }
+  .c-holo .chip.hit { animation: none; }
+  .c-holo.ringing .face::before { animation: none; }
+  .c-holo .tile:hover img { transform: none; }
+}
+
+/* 3D wrappers must not catch clicks in front of the phone screen (found during Mix B) */
+.c-holo .world, .c-holo .flow, .c-holo .row, .c-holo .phonepos, .c-holo .enter, .c-holo .rig { pointer-events: none; }
+.c-holo .face, .c-holo .tile, .c-holo .chip, .c-holo .hd { pointer-events: auto; }

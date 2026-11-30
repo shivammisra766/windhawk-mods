@@ -5,7 +5,7 @@
 # the bar's tool process, unelevated, through a one-shot scheduled task. No Explorer restart, no Windhawk service restart.
 # Run build-bar.ps1 (full build) first, after every bar unit is done.
 # Needs: the WebView2 Evergreen runtime (preinstalled on Windows 11) and the PCTracker agent from the same round.
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-phone-hub.reg, then restart the bar the same way
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-phone-hub.reg, then restart the bar the same way
 # (the previous DLL stays in Engine\Mods\32|64; the loader folder can stay, nothing else reads it).
 $s = $PSScriptRoot
 # The running bar keeps WebView2Loader.dll open: copy only files that differ, so an unchanged loader stays in place.
@@ -29,7 +29,7 @@ try {
   }
   if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'run this elevated' }
 
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-phone-hub.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-phone-hub.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $log.Add("backup: windhawk-hklm-before-phone-hub.reg")
 

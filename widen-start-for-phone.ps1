@@ -9,7 +9,7 @@
 # then bumps SettingsChangeTime on the styler key. Nothing else is touched.
 param([switch]$DryRun, [switch]$Undo)
 $ErrorActionPreference = 'Stop'
-$bk = 'D:\backups\windhawk-2026-11-06'
+$bk = 'D:\Computer_Science\projects\windhawk-mods'
 $regPath = 'HKLM\SOFTWARE\Windhawk\Engine\Mods\windows-11-start-menu-styler'
 $key = 'HKLM:\SOFTWARE\Windhawk\Engine\Mods\windows-11-start-menu-styler'
 $sk = "$key\Settings"

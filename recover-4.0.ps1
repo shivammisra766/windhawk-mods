@@ -19,7 +19,7 @@ Start-Sleep -Seconds 30
 $c = @(Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000;StartTime=$t.AddSeconds(8);ProviderName='Application Error'} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'Explorer\.EXE' }).Count
 Log "explorer crashes in 22 s after removal: $c"
 if ($c -gt 0) {
-  reg import "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-4.0.reg" 2>$null
+  reg import "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-4.0.reg" 2>$null
   Set-ItemProperty "HKLM:\$mod" -Name SettingsChangeTime -Value ([int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) -Type DWord
   Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
   Log 'restored full backup'

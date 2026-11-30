@@ -1,10 +1,10 @@
 # Bar 4.11: keeps the bar on top through Show Desktop (Win+D / three-finger swipe down). Run elevated.
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-bar-4.11.reg, then restart the bar.
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-bar-4.11.reg, then restart the bar.
 $s = $PSScriptRoot
 $out = "$s\install-bar-4.11-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-bar-4.11.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-bar-4.11.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $id = 'local@top-bar'; $ver = '4.11'; $serial = '300051'
   $base = "HKLM:\SOFTWARE\Windhawk\Engine\Mods\$id"

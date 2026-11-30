@@ -1,11 +1,11 @@
 ﻿# 2026-11-27: radial-window-switcher 685944 -> 685945 (Lookup: model warm-up at tap, streamed answers, 45 s keep-alive,
-# 384 px pictures). Run elevated. Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-lookup-snappy-685945.reg
+# 384 px pictures). Run elevated. Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-lookup-snappy-685945.reg
 $ErrorActionPreference = 'Stop'
 $s = $PSScriptRoot
 $out = "$s\install-lookup-snappy-685945-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-lookup-snappy-685945.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-lookup-snappy-685945.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $stamp = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 

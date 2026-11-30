@@ -1,7 +1,7 @@
 # Media: port spec for the top bar
 
 Old source: `C:\ProgramData\Windhawk\ModsSource\dynamic-island-for-windows.wh.cpp` v1.4.0 (24,016 lines, D2D). Bare line numbers below refer to this file.
-Target: `D:\backups\windhawk-2026-11-06\src\topbar-core.cpp` v2.1 (1,717 lines, GDI+). These lines are written `core:N`.
+Target: `D:\Computer_Science\projects\windhawk-mods\topbar-core.cpp` v2.1 (1,717 lines, GDI+). These lines are written `core:N`.
 
 Scope: player, source switching, auto-expand and blocklist, clock in the pill, album-art tint.
 Dropped by the user: lyrics, and all theme and backdrop options. There is **one fixed look, but the album-art tint stays**.

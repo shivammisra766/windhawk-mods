@@ -2,14 +2,14 @@
 # (Width 0, MaxWidth 0, Opacity 0, no hit testing), so the empty black block at its right end no longer depends on
 # the taskbar styler winning a race at logon. Run elevated. No Explorer restart: Windhawk reloads the mod in place
 # on the LibraryFileName change. Build first: build-wave.ps1.
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-dock-tray-fix.reg (elevated), or rerun
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-dock-tray-fix.reg (elevated), or rerun
 # install-lookup-chat-dock-1.9.6.ps1's dock part (DLL 100012 is still in Engine\Mods\64).
 $ErrorActionPreference = 'Stop'
 $s = $PSScriptRoot
 $out = "$s\install-dock-tray-fix-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-dock-tray-fix.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-dock-tray-fix.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $stamp = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $id = 'local@taskbar-dock-seelen-wave'; $ver = '1.9.7-seelenwave'; $dll = "$($id)_$($ver)_100013.dll"

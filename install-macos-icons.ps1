@@ -5,7 +5,7 @@ icon theme. RUN ELEVATED. Undo: uninstall-macos-icons.ps1.
 What it does
   1. Backs up HKLM\SOFTWARE\Windhawk\Engine\Mods (reg export) and writes
      state.json (every value it changes, with the old value) into
-     D:\backups\windhawk-2026-11-06\icons-backup-<time>\.
+     D:\Computer_Science\projects\windhawk-mods\icons-backup-<time>\.
   2. Adds our theme folder (theme.ini + resource DLLs built by
      macos-icons\build-macos-icons.ps1) to icon-resource-redirect's
      Settings\themePaths[n]. The macOSx iconTheme stays as it is (system icons,
@@ -27,9 +27,9 @@ Afterwards: refresh the icon cache (ie4uinit.exe -show as your user), and for
 Explorer/dock/Start to drop cached icons, sign out or restart Explorer yourself.
 #>
 param(
-    [string]$ThemeDir    = 'D:\backups\windhawk-2026-11-06\icon-theme-macos',
+    [string]$ThemeDir    = 'D:\Computer_Science\projects\windhawk-mods\icon-theme-macos',
     [string]$ThemeIni    = 'theme.ini',   # or theme-minimal.ini; themePaths[n] gets the .ini path
-    [string]$ShortcutDir = 'D:\backups\windhawk-2026-11-06\macos-shortcuts',
+    [string]$ShortcutDir = 'D:\Computer_Science\projects\windhawk-mods\macos-shortcuts',
     [string]$MapFile     = (Join-Path $PSScriptRoot 'macos-icons\icon-map.psd1'),
     [switch]$AddToStartMenu,
     [switch]$GroupWithApp,      # set System.AppUserModel.ID on packaged-app shortcuts
@@ -54,7 +54,7 @@ if (-not $setKey) { $setKey = $modKey.CreateSubKey('Settings') }
 
 # --- 1. backup ------------------------------------------------------------
 $stamp  = Get-Date -Format 'yyyyMMdd-HHmmss'
-$backup = "D:\backups\windhawk-2026-11-06\icons-backup-$stamp"
+$backup = "D:\Computer_Science\projects\windhawk-mods\icons-backup-$stamp"
 New-Item -ItemType Directory -Force $backup | Out-Null
 & reg.exe export 'HKLM\SOFTWARE\Windhawk\Engine\Mods' (Join-Path $backup 'windhawk-mods.reg') /y | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'reg export failed; nothing changed.' }

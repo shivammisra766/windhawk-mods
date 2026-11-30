@@ -5,7 +5,7 @@
 $s = $PSScriptRoot
 $out = "$s\install-clean-result.txt"
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-clean-panels.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-clean-panels.reg" /y | Out-Null
   $base = 'HKLM:\SOFTWARE\Windhawk\Engine\Mods'
   $now = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 

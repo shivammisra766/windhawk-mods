@@ -5,7 +5,7 @@
 # -RestartHosts: also stop ShellExperienceHost and ShellHost (Windows restarts them, like install-split.ps1 did);
 # the panel's first open after that is a cold one.
 # The bar must also be rebuilt and installed (panels.inc changed; bar-core's install-bar-round1.ps1).
-# Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-panel-split-round1.reg
+# Undo: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-panel-split-round1.reg
 param([switch]$RestartHosts)
 $ErrorActionPreference = 'Stop'
 $s = $PSScriptRoot
@@ -18,7 +18,7 @@ try {
   $dst = "C:\ProgramData\Windhawk\Engine\Mods\64\$dll"
   if (-not (Test-Path $key)) { throw "registry key missing: $key" }
   if (-not (Test-Path $src)) { throw "missing $src (run build-split.ps1)" }
-  $backup = 'D:\backups\windhawk-2026-11-06\windhawk-hklm-before-panel-split-round1.reg'
+  $backup = 'D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-panel-split-round1.reg'
   if (-not (Test-Path $backup)) {  # Keep the first one: the state before this install.
     reg export "HKLM\SOFTWARE\Windhawk" $backup /y | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }

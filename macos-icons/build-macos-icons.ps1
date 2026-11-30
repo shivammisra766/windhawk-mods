@@ -14,8 +14,8 @@ the original app files (as data), and writes into -OutDir.
 Usage: powershell -ExecutionPolicy Bypass -File build-macos-icons.ps1
 #>
 param(
-    [string]$SvgDir = 'D:\backups\windhawk-2026-11-06\third-party\macos-icons\whitesur',
-    [string]$OutDir = 'D:\backups\windhawk-2026-11-06\icon-theme-macos',
+    [string]$SvgDir = 'D:\Computer_Science\projects\windhawk-mods\third-party\macos-icons\whitesur',
+    [string]$OutDir = 'D:\Computer_Science\projects\windhawk-mods\icon-theme-macos',
     [string]$Edge   = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
 )
 $ErrorActionPreference = 'Stop'

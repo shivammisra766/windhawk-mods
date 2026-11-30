@@ -3,7 +3,7 @@
 # a failing step does not stop the others. Pick steps with -Only, e.g. -Only zoom  or  -Only bridge,parallax.
 # No Explorer kill, no service restart: Windhawk reloads in-process mods in place when LibraryFileName changes.
 # Only the parallax tool process (windhawk.exe -tool-mod local@parallax-wallpaper-idle) is restarted.
-# Undo a step: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-<mod>-round1.reg (then, for parallax,
+# Undo a step: reg import D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-<mod>-round1.reg (then, for parallax,
 # restart its tool process the same way this script does).
 param([string[]]$Only = @('zoom', 'bridge', 'parallax'))
 $s = $PSScriptRoot
@@ -16,7 +16,7 @@ $bad = @($Only | Where-Object { $_ -notin 'zoom', 'bridge', 'parallax' })
 if ($bad.Count) { "ERROR: unknown -Only value(s): $($bad -join ', ') (use zoom, bridge, parallax)" | Out-File $out; exit 1 }
 
 function Backup($name) {
-  $file = "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-$name-round1.reg"
+  $file = "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-$name-round1.reg"
   reg export "HKLM\SOFTWARE\Windhawk" $file /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
 }

@@ -5,7 +5,7 @@ Status: research only, nothing built or installed. Written 2026-11-07.
 Sources and abbreviations:
 
 - **OLD** = `C:\ProgramData\Windhawk\ModsSource\dynamic-island-for-windows.wh.cpp` (24,016 lines, v1.4.0, MIT)
-- **BAR** = `D:\backups\windhawk-2026-11-06\src\topbar-core.cpp` (v2.1, 1,717 lines)
+- **BAR** = `D:\Computer_Science\projects\windhawk-mods\topbar-core.cpp` (v2.1, 1,717 lines)
 - **BUILD** = `build-bar.ps1`, **SPLIT** = `local@panel-split.wh.cpp`, **BRIDGE** = `local@tray-bridge.wh.cpp`
 
 How far to trust the numbers below:

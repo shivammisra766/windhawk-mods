@@ -3,7 +3,7 @@
 $s = $PSScriptRoot
 $out = "$s\install-shutdown-result.txt"
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-dark-shutdown.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-dark-shutdown.reg" /y | Out-Null
   $id = 'local@dark-shutdown-dialog'; $ver = '1.0.2'; $serial = '700003'; $dll = "$($id)_$($ver)_$serial.dll"
   Copy-Item "$s\build\64\$dll" "C:\ProgramData\Windhawk\Engine\Mods\64\$dll" -Force
   Copy-Item "$s\$id.wh.cpp" "C:\ProgramData\Windhawk\ModsSource\$id.wh.cpp" -Force

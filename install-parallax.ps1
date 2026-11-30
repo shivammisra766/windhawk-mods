@@ -5,7 +5,7 @@
 $s = $PSScriptRoot
 $out = "$s\install-parallax-result.txt"
 try {
-  reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-parallax-idle.reg" /y | Out-Null
+  reg export "HKLM\SOFTWARE\Windhawk" "D:\Computer_Science\projects\windhawk-mods\windhawk-hklm-before-parallax-idle.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $id = 'local@parallax-wallpaper-idle'; $ver = '0.9.2.1'; $serial = '800001'; $dll = "$($id)_$($ver)_$serial.dll"
   $orig = 'parallax-wallpaper'
