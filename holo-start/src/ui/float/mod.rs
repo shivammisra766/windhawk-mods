@@ -11,6 +11,7 @@ pub mod glue;
 pub mod liquid;
 pub mod mirror;
 pub mod qa;
+pub mod qa_real;
 
 use std::time::Instant;
 
@@ -90,6 +91,8 @@ pub struct Vis {
     pub space: ContainerVisual,
     pub goo: ShapeVisual,
     pub goo_geo: CompositionPathGeometry,
+    /// the neck shape (hidden by scale 0 while there is no liquid: SetPath(null) crashes dcomp, see push_goo)
+    pub goo_sh: CompositionSpriteShape,
     pub pud_geo: CompositionRoundedRectangleGeometry,
     pub pud: CompositionSpriteShape,
     pub glow: SpriteVisual,
@@ -100,7 +103,7 @@ pub struct Vis {
     pub screen: SpriteVisual,
     pub isl: SpriteVisual,
     pub ring: SpriteVisual,
-    pub _mag: ShapeVisual,
+    pub mag: ShapeVisual,
     pub mag_geo: CompositionPathGeometry,
     pub fake_pill: SpriteVisual,
 }
@@ -160,6 +163,8 @@ pub struct Float {
     pub bar_sent: Option<bool>,
     /// QA: a fixed clock (ms) so frames are deterministic
     pub qa_now: Option<f64>,
+    /// QA `--qa-float-real`: the real window path, on a fake monitor outside every real one
+    pub real: bool,
     pub last_call: crate::sys::phone::CallState,
 }
 
@@ -173,7 +178,7 @@ impl Float {
             isl_cache: None, events: Vec::new(), t0: Instant::now(), reduce_motion: false, caret: true, ring_on: false, mirror: None, pkg: None,
             ripple: None, n: [Vec::new(), Vec::new(), Vec::new()], pud_r: None, mag: Vec::new(), goo_op: 1.0, magnet_on: false, mirror_ok: true,
             fake_bar: false, hung_vis: false, body_drawn: None, magnet_want: None,
-            press_start: None, mstate: mirror::MState::Off, mgen: 0, bar_sent: None, qa_now: None, last_call: Default::default(),
+            press_start: None, mstate: mirror::MState::Off, mgen: 0, bar_sent: None, qa_now: None, real: false, last_call: Default::default(),
         }
     }
     pub fn now(&self) -> f64 { self.qa_now.unwrap_or_else(|| self.t0.elapsed().as_secs_f64() * 1000.0) }
@@ -319,7 +324,7 @@ impl Float {
         ms.SetStrokeThickness(1.5).unwrap();
         mag.Shapes().unwrap().Append(&ms).unwrap();
         space.Children().unwrap().InsertAtTop(&mag).unwrap();
-        self.vis = Some(Vis { root, space, goo, goo_geo, pud_geo, pud, glow, phone, body, chrome, screen_c, screen, isl, ring, _mag: mag, mag_geo, fake_pill });
+        self.vis = Some(Vis { root, space, goo, goo_geo, goo_sh: sh, pud_geo, pud, glow, phone, body, chrome, screen_c, screen, isl, ring, mag, mag_geo, fake_pill });
     }
 
     /// Raster helper: draw a sprite at this monitor's DPI (the scene's Gfx keeps Start's scale).
@@ -496,7 +501,18 @@ impl Float {
         let Some(vis) = &self.vis else { return };
         let shapes: Vec<&Shape> = self.n.iter().filter(|s| !s.is_empty()).collect();
         let path = if shapes.is_empty() { None } else { liquid::to_path(&g.d2d_factory, &shapes) };
-        let _ = vis.goo_geo.SetPath(path.as_ref());
+        // Never SetPath(null): on dcomp 10.0.26100 put_Path(nullptr) on a geometry that already holds a path reads
+        // through a null pointer (AV dcomp.dll+0x48282, the live drag-out crash: the neck ends -> no shapes). Keep the
+        // last path and hide the shape instead; a geometry that never had a path is left alone.
+        match &path {
+            Some(pa) => {
+                let _ = vis.goo_geo.SetPath(pa);
+                let _ = vis.goo_sh.SetScale(v2(1.0, 1.0));
+            }
+            None => {
+                let _ = vis.goo_sh.SetScale(v2(0.0, 0.0));
+            }
+        }
         match self.pud_r {
             Some((r, rad)) if r.width > 0.5 && r.height > 0.5 => {
                 vis.pud_geo.SetOffset(v2(r.left, r.top)).unwrap();
@@ -511,7 +527,15 @@ impl Float {
         }
         vis.goo.SetOpacity(self.goo_op.clamp(0.0, 1.0)).unwrap();
         let mp = if self.mag.is_empty() { None } else { liquid::to_path(&g.d2d_factory, &[&self.mag]) };
-        let _ = vis.mag_geo.SetPath(mp.as_ref());
+        match &mp {
+            Some(pa) => {
+                let _ = vis.mag_geo.SetPath(pa);
+                let _ = vis.mag.SetIsVisible(true);
+            }
+            None => {
+                let _ = vis.mag.SetIsVisible(false); // never SetPath(null), see above
+            }
+        }
     }
 
     /// The bar island's glow while the pointer is in the magnet zone (we cannot restyle the bar: draw it over it).

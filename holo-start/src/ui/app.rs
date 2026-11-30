@@ -73,6 +73,12 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+/// QA `--qa-float-real`: the App lives where the window procedure finds it, so messages the real float window
+/// receives (timers, capture changes, moves) take the app's own path. Borrow it only between messages.
+pub fn qa_install(app: App) { APP.with(|a| *a.borrow_mut() = Some(app)); }
+pub fn qa_with<R>(f: impl FnOnce(&mut App) -> R) -> R { APP.with(|a| f(a.borrow_mut().as_mut().expect("qa app"))) }
+pub fn qa_uninstall() -> Option<App> { APP.with(|a| a.borrow_mut().take()) }
+
 pub fn now_ms() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
 
 pub fn clock_strings() -> (String, String) {

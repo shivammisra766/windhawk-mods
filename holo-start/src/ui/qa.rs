@@ -59,6 +59,9 @@ pub fn ws(tag: &str) {
 fn arg(args: &[String], k: &str, n: usize) -> Option<String> { args.iter().position(|a| a == k).and_then(|i| args.get(i + n).cloned()) }
 
 pub fn main(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--qa-float-real") {
+        return super::float::qa_real::run(args); // the real float window path, off-screen
+    }
     let Some(state) = arg(args, "--qa-shot", 1) else {
         eprintln!("usage: holo-start --qa-shot <state> <out.png> [WxH] [--qa-phone f.json] [--qa-pctracker dir] [--qa-pins none|a,b]");
         return 2;

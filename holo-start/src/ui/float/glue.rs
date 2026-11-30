@@ -81,6 +81,13 @@ impl App {
         Some(self.float_msg(hwnd, msg, wp, lp))
     }
 
+    /// The float renders into the QA root (off-screen shots) instead of its own window. False in the app and in
+    /// `--qa-float-real`, which runs the real HoloStart.Phone window + DesktopWindowTarget off-screen.
+    pub(in crate::ui) fn fsim(&self) -> bool { self.qa && !self.float.real }
+
+    /// The monitor under a physical point; `--qa-float-real`: always the off-screen fake monitor.
+    fn fmon_at(&self, x: i32, y: i32) -> Mon { if self.float.real { self.float.mon } else { monitor_at(x, y) } }
+
     fn float_ml(&self, lp: LPARAM) -> P {
         let (x, y) = lp_xy(lp);
         let f = &self.float;
@@ -203,9 +210,10 @@ impl App {
     // ------------------------------------------------------------ window
 
     fn float_window(&mut self) {
+        let sim = self.fsim();
         let f = &mut self.float;
         f.build(&self.sc.g);
-        if self.qa {
+        if sim {
             // off-screen render: the float's tree lives in the QA root, above Start
             if f.target.is_none() && f.hwnd.is_invalid() {
                 let root = f.vis.as_ref().unwrap().root.clone();
@@ -219,7 +227,8 @@ impl App {
         }
         unsafe {
             let Ok(inst) = GetModuleHandleW(None) else { return };
-            let cls = HSTRING::from(CLASS);
+            // QA (--qa-float-real): a class no other tool looks for (D12)
+            let cls = HSTRING::from(if self.qa { "HoloStart.QAPhone" } else { CLASS });
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(crate::ui::app::wndproc),
@@ -244,6 +253,7 @@ impl App {
 
     /// Place the window: the whole monitor while the liquid is on screen, else snug around the phone.
     fn float_place_window(&mut self, show: bool) {
+        let sim = self.fsim();
         let f = &mut self.float;
         let l = f.lay();
         let dpi = f.mon.dpi;
@@ -256,9 +266,9 @@ impl App {
             (x, y, ((l.w + 2.0 * MX) * dpi).ceil() as i32, ((f.v.py - top + l.h + MB) * dpi).ceil() as i32)
         };
         // QA: the render root is the whole "monitor"
-        f.org = if self.qa { p(0.0, 0.0) } else { f.mon.to_ml(x, y) };
+        f.org = if sim { p(0.0, 0.0) } else { f.mon.to_ml(x, y) };
         f.place();
-        if self.qa || f.hwnd.is_invalid() {
+        if sim || f.hwnd.is_invalid() {
             return;
         }
         let topmost = f.overlay || f.s.top || f.s.hung || f.last_call == CallState::Ringing;
@@ -287,7 +297,7 @@ impl App {
 
     /// Open (or update) the floating phone. `front` = it was asked for (Start's Mirror button, phone_open.json).
     pub(in crate::ui) fn float_open(&mut self, mode: Option<Mode>, pkg: Option<String>, front: bool) {
-        self.float.mirror_ok = self.qa || sys::mirror::available();
+        self.float.mirror_ok = self.fsim() || sys::mirror::available();
         if let Some(m) = mode {
             self.float.s.mode = if self.float.mirror_ok { m } else { Mode::Hub };
             if m == Mode::Hub {
@@ -334,10 +344,10 @@ impl App {
         self.float_redraw();
         self.float_place_window(true);
         self.float_entrance();
-        if !self.qa && !self.float.hwnd.is_invalid() {
+        if !self.fsim() && !self.float.hwnd.is_invalid() {
             unsafe {
                 let _ = SetTimer(self.float.hwnd, T_FCLOCK, 1000, None);
-                if front {
+                if front && !self.qa {
                     let _ = SetForegroundWindow(self.float.hwnd);
                 }
             }
@@ -349,7 +359,7 @@ impl App {
 
     fn float_entrance(&mut self) {
         let Some(vis) = &self.float.vis else { return };
-        if self.float.reduce_motion || self.qa {
+        if self.float.reduce_motion || self.fsim() {
             let _ = vis.root.SetOpacity(1.0);
             return;
         }
@@ -366,6 +376,7 @@ impl App {
         if !self.float.open && self.float.d.is_none() {
             return;
         }
+        let sim = self.fsim();
         let f = &mut self.float;
         f.open = false;
         f.s.open = false;
@@ -376,7 +387,7 @@ impl App {
         f.hover = None;
         f.focus = None;
         f.overlay = false;
-        if !self.qa && !f.hwnd.is_invalid() {
+        if !sim && !f.hwnd.is_invalid() {
             unsafe {
                 let _ = KillTimer(f.hwnd, T_FCLOCK);
                 let _ = KillTimer(f.hwnd, T_FCARET);
@@ -424,7 +435,7 @@ impl App {
     }
 
     pub(in crate::ui) fn float_redraw(&mut self) {
-        if !self.float.open || self.float.vis.is_none() && self.float.hwnd.is_invalid() && !self.qa {
+        if !self.float.open || self.float.vis.is_none() && self.float.hwnd.is_invalid() && !self.fsim() {
             return;
         }
         let sc = &mut self.sc;
@@ -471,7 +482,7 @@ impl App {
     }
 
     fn start_origin(&self) -> (i32, i32) {
-        if self.qa {
+        if self.fsim() {
             return (0, 0);
         }
         let mut r = RECT::default();
@@ -491,7 +502,7 @@ impl App {
         let (x, y) = lp_xy(lp);
         let (wx, wy) = self.start_origin();
         let (cx, cy) = (wx + x, wy + y);
-        let dpi = if self.qa { 1.0 } else { monitor_at(sx, sy).dpi };
+        let dpi = if self.fsim() { 1.0 } else { self.fmon_at(sx, sy).dpi };
         if (((cx - sx) as f32).hypot((cy - sy) as f32)) / dpi < 10.0 {
             return true; // still a press: Start must not start hovering/tilting under it
         }
@@ -526,13 +537,13 @@ impl App {
 
     /// Physical screen points: where the press started and where the pointer is now.
     pub(in crate::ui) fn float_begin_out(&mut self, from: (i32, i32), now: (i32, i32)) {
-        if !self.qa {
+        if !self.fsim() {
             let (wx, wy) = self.start_origin();
             let mut r = RECT::default();
             unsafe {
                 let _ = GetWindowRect(self.host.hwnd, &mut r);
             }
-            self.float.mon = monitor_at((r.left + r.right) / 2, wy.max(r.top) + 10);
+            self.float.mon = self.fmon_at((r.left + r.right) / 2, wy.max(r.top) + 10);
             let _ = wx;
         }
         self.float.reduce_motion = crate::ui::app::reduce_motion();
@@ -555,7 +566,7 @@ impl App {
         // Start dims while dragging; the vacated phone dims more
         let _ = self.sc.bloom.SetOpacity(0.35);
         let _ = self.sc.enter.SetOpacity(0.5);
-        if !self.qa {
+        if !self.fsim() {
             unsafe {
                 let _ = SetCapture(self.float.hwnd);
             }
@@ -695,7 +706,7 @@ impl App {
                 let sp = p((local.x - l.screen.left) / l.k, (local.y - l.screen.top) / l.k);
                 self.float.ripple = Some((sp, self.float.now()));
                 self.float_redraw();
-                if !self.qa {
+                if !self.fsim() {
                     unsafe {
                         let _ = SetTimer(self.float.hwnd, T_FRIPPLE, 400, None);
                     }
@@ -736,7 +747,7 @@ impl App {
                 self.float.caret = true;
                 self.float.focus = Some(FT::Ph(Ph::ReplyBox(k)));
                 self.float.focus_vis = true;
-                if !self.qa {
+                if !self.fsim() {
                     unsafe {
                         let _ = SetTimer(self.float.hwnd, T_FCARET, 530, None);
                     }
@@ -752,7 +763,7 @@ impl App {
     fn float_send(&mut self, k: String) {
         self.send_reply(k.clone());
         self.float.focus = Some(FT::Ph(Ph::Open(k)));
-        if !self.qa {
+        if !self.fsim() {
             unsafe {
                 let _ = KillTimer(self.float.hwnd, T_FCARET);
             }
@@ -774,7 +785,7 @@ impl App {
                 VK_ESCAPE => {
                     self.sc.m.replying = None;
                     self.float.focus = Some(FT::Ph(Ph::Reply(k)));
-                    if !self.qa {
+                    if !self.fsim() {
                         unsafe {
                             let _ = KillTimer(self.float.hwnd, T_FCARET);
                         }
@@ -882,7 +893,7 @@ impl App {
                     self.float.overlay = false;
                     self.float_redraw();
                     self.float_place_window(true);
-                    if !self.qa && !self.float.hwnd.is_invalid() {
+                    if !self.fsim() && !self.float.hwnd.is_invalid() {
                         unsafe {
                             let _ = SetTimer(self.float.hwnd, T_FCLOCK, 1000, None);
                         }
@@ -935,7 +946,7 @@ impl App {
             }
             return;
         }
-        if self.qa || self.float.hwnd.is_invalid() {
+        if self.fsim() || self.float.hwnd.is_invalid() {
             return;
         }
         if self.float.mirror.is_none() && !matches!(self.float.mstate, MState::Failed(_)) {
@@ -959,12 +970,13 @@ impl App {
             }));
             self.float.mirror = Some(m);
             self.float.mstate = MState::Connecting;
-            self.hub.request_panel(PanelView::Mirror, self.float.pkg.clone(), Box::new(move |r| {
+            let qa_log = self.effect("float mirror panel_open".into());
+            if !qa_log { self.hub.request_panel(PanelView::Mirror, self.float.pkg.clone(), Box::new(move |r| {
                 *PANEL.lock().unwrap() = Some((gen, r));
                 unsafe {
                     let _ = PostMessageW(HWND(main as _), WM_FLOAT_PANEL, WPARAM(0), LPARAM(0));
                 }
-            }));
+            })); }
             self.float_mirror_bounds();
             self.float_redraw();
         }
