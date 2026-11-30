@@ -3,6 +3,7 @@
 // events, one timer per minute for the clock, and display frames (vsync) only while something moves.
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <ole2.h>
