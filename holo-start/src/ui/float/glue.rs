@@ -28,6 +28,13 @@ pub const WM_FLOAT_MIRROR: u32 = WM_APP + 12;
 const T_FCLOCK: usize = 21;
 const T_FCARET: usize = 22;
 const T_FRIPPLE: usize = 23;
+/// after the page loaded: how long it may take to report its state (an agent without the bare mirror page never does)
+const T_FPAGE: usize = 24;
+/// the fold back into the island has ended: hide the window
+const T_FHIDE: usize = 25;
+const BLOOM_IN_MS: u64 = 260;
+const BLOOM_OUT_MS: u64 = 180;
+const PAGE_WAIT_MS: u32 = 6000;
 
 static OPEN_REQ: Mutex<Option<PhoneOpen>> = Mutex::new(None);
 static PANEL: Mutex<Option<(u32, Result<String, String>)>> = Mutex::new(None);
@@ -37,6 +44,15 @@ thread_local! {
 
 fn lp_xy(lp: LPARAM) -> (i32, i32) { ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32) }
 fn key_down(vk: VIRTUAL_KEY) -> bool { unsafe { GetKeyState(vk.0 as i32) < 0 } }
+
+/// The liquid window: draws only, never takes the pointer or the focus.
+unsafe extern "system" fn liquid_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
 
 impl App {
     /// After the App exists (normal mode only): take phone_open.json requests and restore a phone left out.
@@ -78,6 +94,11 @@ impl App {
         if hwnd != self.float.hwnd {
             return None;
         }
+        // QA (--qa-float-real / --qa-mirror-live): the QA host window has its own procedure, so the float's posted
+        // messages go to the float window instead
+        if matches!(msg, WM_FLOAT_OPEN | WM_FLOAT_PANEL | WM_FLOAT_MIRROR) {
+            return self.float_route(HWND::default(), msg, wp, lp);
+        }
         Some(self.float_msg(hwnd, msg, wp, lp))
     }
 
@@ -89,8 +110,15 @@ impl App {
     fn fmon_at(&self, x: i32, y: i32) -> Mon { if self.float.real { self.float.mon } else { monitor_at(x, y) } }
 
     fn float_ml(&self, lp: LPARAM) -> P {
-        let (x, y) = lp_xy(lp);
         let f = &self.float;
+        if !self.qa {
+            // the window moves with the phone every frame: client coordinates of a queued message are relative to
+            // where the window WAS; the message's screen position is not
+            let pos = unsafe { GetMessagePos() };
+            let (x, y) = ((pos & 0xffff) as i16 as i32, ((pos >> 16) & 0xffff) as i16 as i32);
+            return f.mon.to_ml(x, y);
+        }
+        let (x, y) = lp_xy(lp);
         p(f.org.x + x as f32 / f.mon.dpi, f.org.y + y as f32 / f.mon.dpi)
     }
 
@@ -157,6 +185,12 @@ impl App {
             WM_TIMER => {
                 match wp.0 {
                     T_FCLOCK => self.float_tick(),
+                    T_FHIDE => {
+                        unsafe {
+                            let _ = KillTimer(hwnd, T_FHIDE);
+                        }
+                        self.float_vanished();
+                    }
                     crate::ui::access::T_FTIP => self.ftip_show(),
                     T_FCARET => {
                         self.float.caret = !self.float.caret;
@@ -170,6 +204,15 @@ impl App {
                         }
                         self.float.ripple = None;
                         self.float_redraw();
+                    }
+                    T_FPAGE => {
+                        unsafe {
+                            let _ = KillTimer(hwnd, T_FPAGE);
+                        }
+                        if !self.float.mpage && matches!(self.float.mstate, MState::Off | MState::Connecting(_)) {
+                            sys::life::log("mirror: the agent page never reported its state (agent without the bare mirror page)");
+                            self.float_mstate(MState::Failed("Update PCTracker on this PC to mirror here".into()));
+                        }
                     }
                     _ => {}
                 }
@@ -217,6 +260,8 @@ impl App {
             // off-screen render: the float's tree lives in the QA root, above Start
             if f.target.is_none() && f.hwnd.is_invalid() {
                 let root = f.vis.as_ref().unwrap().root.clone();
+                let lroot = f.vis.as_ref().unwrap().lroot.clone();
+                let _ = self.sc.root.Children().unwrap().InsertAtTop(&lroot);
                 let _ = self.sc.root.Children().unwrap().InsertAtTop(&root);
                 f.hwnd = HWND(1 as _); // marker: attached (never used as a real window in QA)
             }
@@ -248,38 +293,90 @@ impl App {
             let _ = target.SetRoot(&f.vis.as_ref().unwrap().root);
             f.hwnd = h;
             f.target = Some(target);
+            f.compact = true;
+            // the liquid's own window: whole monitor, click-through, never activated, shown only while needed
+            let lcls = HSTRING::from(if self.qa { "HoloStart.QAPhoneLiquid" } else { "HoloStart.PhoneLiquid" });
+            let lwc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(liquid_proc),
+                hInstance: inst.into(),
+                lpszClassName: PCWSTR(lcls.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&lwc);
+            let lex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+            if let Ok(lh) = CreateWindowExW(lex, PCWSTR(lcls.as_ptr()), &HSTRING::from("Phone liquid"), WS_POPUP, 0, 0, 1, 1, None, None, inst, None) {
+                if let Ok(lt) = interop.CreateDesktopWindowTarget(lh, true) {
+                    let _ = lt.SetRoot(&f.vis.as_ref().unwrap().lroot);
+                    f.lhwnd = lh;
+                    f.ltarget = Some(lt);
+                }
+            }
         }
     }
 
-    /// Place the window: the whole monitor while the liquid is on screen, else snug around the phone.
-    fn float_place_window(&mut self, show: bool) {
-        let sim = self.fsim();
-        let f = &mut self.float;
+    /// The phone window's rect for the phone where it is now (physical px): snug around it, always the same size
+    /// for a layout, its origin `org` (set by place()) a fixed margin from the phone.
+    fn float_wrect(&self) -> (i32, i32, i32, i32) {
+        let f = &self.float;
         let l = f.lay();
         let dpi = f.mon.dpi;
-        let (x, y, w, h) = if f.overlay {
-            let r = f.mon.rect;
-            (r.left, r.top, r.right - r.left, r.bottom - r.top)
-        } else {
-            let top = if f.v.py <= 0.5 { 0.0 } else { f.v.py - MT };
-            let (x, y) = f.mon.to_phys(p(f.v.px - MX, top));
-            (x, y, ((l.w + 2.0 * MX) * dpi).ceil() as i32, ((f.v.py - top + l.h + MB) * dpi).ceil() as i32)
-        };
-        // QA: the render root is the whole "monitor"
-        f.org = if sim { p(0.0, 0.0) } else { f.mon.to_ml(x, y) };
-        f.place();
-        if sim || f.hwnd.is_invalid() {
+        let (x, y) = f.mon.to_phys(f.org);
+        (x, y, ((l.w + 2.0 * MX) * dpi).ceil() as i32, ((l.h + MT + MB) * dpi).ceil() as i32)
+    }
+
+    /// Place the windows (z-order, topmost, size, the liquid window) and push the frame.
+    fn float_place_window(&mut self, show: bool) {
+        let sim = self.fsim();
+        if sim {
+            self.float.org = p(0.0, 0.0); // QA: the render root is the whole "monitor"
+        }
+        self.float.place();
+        if sim || self.float.hwnd.is_invalid() {
             return;
         }
+        let (x, y, w, h) = self.float_wrect();
+        let f = &mut self.float;
         let topmost = f.overlay || f.s.top || f.s.hung || f.last_call == CallState::Ringing;
         let mut flags = SWP_NOACTIVATE;
         if show {
             flags |= SWP_SHOWWINDOW;
         }
+        f.wrect = Some((x, y, w, h));
         unsafe {
             let _ = SetWindowPos(f.hwnd, if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }, x, y, w, h, flags);
+            if !f.lhwnd.is_invalid() {
+                if f.overlay {
+                    let r = f.mon.rect;
+                    // right under the phone (both topmost during a drag: above the bar, the phone above the liquid)
+                    let _ = SetWindowPos(f.lhwnd, f.hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                } else {
+                    let _ = ShowWindow(f.lhwnd, SW_HIDE);
+                }
+            }
         }
         self.float_mirror_bounds();
+    }
+
+    /// Per frame: move the phone window with the phone (one SetWindowPos, no resize, no z-order change). The
+    /// WebView child moves with it in the same DWM frame, so nothing inside the phone ever lags or tears.
+    fn float_follow(&mut self) {
+        if self.fsim() || self.float.hwnd.is_invalid() || !self.float.open {
+            return;
+        }
+        let r = self.float_wrect();
+        if self.float.wrect == Some(r) {
+            return;
+        }
+        let size_changed = self.float.wrect.map(|o| o.2 != r.2 || o.3 != r.3).unwrap_or(true);
+        self.float.wrect = Some(r);
+        unsafe {
+            let mut fl = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+            if !size_changed {
+                fl |= SWP_NOSIZE;
+            }
+            let _ = SetWindowPos(self.float.hwnd, None, r.0, r.1, r.2, r.3, fl);
+        }
     }
 
     fn float_set_overlay(&mut self, on: bool) {
@@ -287,9 +384,6 @@ impl App {
             return;
         }
         self.float.overlay = on;
-        if let Some(m) = &self.float.mirror {
-            if on { m.hide() } else { m.show() }
-        }
         self.float_place_window(false);
     }
 
@@ -317,6 +411,15 @@ impl App {
                 }
             }
             return;
+        }
+        if self.float.vanishing {
+            // reopened while folding away: it simply blooms out again
+            self.float.vanishing = false;
+            if !self.float.hwnd.is_invalid() {
+                unsafe {
+                    let _ = KillTimer(self.float.hwnd, T_FHIDE);
+                }
+            }
         }
         let f = &mut self.float;
         f.open = true;
@@ -357,29 +460,111 @@ impl App {
         self.float_save();
     }
 
-    fn float_entrance(&mut self) {
+    fn float_entrance(&mut self) { self.float_bloom(true); }
+
+    /// Round 3 (user): the floating phone appears and goes the Island-bloom way: it unfolds out of its own island
+    /// pill (a rounded clip growing from the pill to the whole device, 260 ms, strong ease-out, opacity leading), and
+    /// folds back into it when put back / hidden (180 ms). Reduced motion: opacity only.
+    fn float_bloom(&mut self, show: bool) {
+        let sim = self.fsim();
+        let reduce = self.float.reduce_motion;
+        let l = self.float.lay();
+        let iw = self.float.island_w(&self.sc.g, &self.sc.m);
         let Some(vis) = &self.float.vis else { return };
-        if self.float.reduce_motion || self.fsim() {
-            let _ = vis.root.SetOpacity(1.0);
+        let g = &self.sc.g;
+        let ts = |ms: u64| windows::Foundation::TimeSpan::from(std::time::Duration::from_millis(ms));
+        let ms = if show { BLOOM_IN_MS } else { BLOOM_OUT_MS };
+        let _ = vis.root.StopAnimation(&HSTRING::from("Opacity"));
+        let _ = vis.root.SetOpacity(1.0);
+        let _ = vis.phone.SetClip(None::<&windows::UI::Composition::CompositionClip>);
+        if sim {
             return;
         }
-        let g = &self.sc.g;
-        let a = g.comp.CreateScalarKeyFrameAnimation().unwrap();
-        a.InsertKeyFrame(0.0, 0.0).unwrap();
-        a.InsertKeyFrameWithEasingFunction(1.0, 1.0, &g.easing).unwrap();
-        a.SetDuration(windows::Foundation::TimeSpan::from(std::time::Duration::from_millis(200))).unwrap();
-        let _ = vis.root.StartAnimation(&HSTRING::from("Opacity"), &a);
+        let o = g.comp.CreateScalarKeyFrameAnimation().unwrap();
+        if show {
+            o.InsertKeyFrame(0.0, 0.0).unwrap();
+            o.InsertKeyFrameWithEasingFunction(if reduce { 1.0 } else { 0.45 }, 1.0, &g.easing).unwrap();
+        } else {
+            o.InsertKeyFrame(0.0, 1.0).unwrap();
+            o.InsertKeyFrame(if reduce { 0.0 } else { 0.55 }, 1.0).unwrap();
+            o.InsertKeyFrameWithEasingFunction(1.0, 0.0, &g.easing).unwrap();
+        }
+        o.SetDuration(ts(if reduce { 160 } else { ms })).unwrap();
+        let _ = vis.root.StartAnimation(&HSTRING::from("Opacity"), &o);
+        if reduce {
+            return;
+        }
+        // the clip: island pill (phone-local) <-> the whole device plus room for its shadow
+        let pill = [(l.w - iw) / 2.0, 8.0, (l.w + iw) / 2.0, 42.0, 17.0];
+        let full = [-MX - FIL, -MT, l.w + MX + FIL, l.h + MB, 44.0];
+        let (a, b) = if show { (pill, full) } else { (full, pill) };
+        let clip = g.comp.CreateRectangleClipWithSidesAndRadius(a[0], a[1], a[2], a[3], v2(a[4], a[4]), v2(a[4], a[4]), v2(a[4], a[4]), v2(a[4], a[4])).unwrap();
+        for (i, k) in ["Left", "Top", "Right", "Bottom"].iter().enumerate() {
+            let an = g.comp.CreateScalarKeyFrameAnimation().unwrap();
+            an.InsertKeyFrame(0.0, a[i]).unwrap();
+            an.InsertKeyFrameWithEasingFunction(1.0, b[i], &g.easing).unwrap();
+            an.SetDuration(ts(ms)).unwrap();
+            let _ = clip.StartAnimation(&HSTRING::from(*k), &an);
+        }
+        for k in ["TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"] {
+            let an = g.comp.CreateVector2KeyFrameAnimation().unwrap();
+            an.InsertKeyFrame(0.0, v2(a[4], a[4])).unwrap();
+            an.InsertKeyFrameWithEasingFunction(1.0, v2(b[4], b[4]), &g.easing).unwrap();
+            an.SetDuration(ts(ms)).unwrap();
+            let _ = clip.StartAnimation(&HSTRING::from(k), &an);
+        }
+        let _ = vis.phone.SetClip(&clip);
+    }
+
+    /// The fold back into the island ended: hide the window for real (nothing animates while hidden, D4).
+    fn float_vanished(&mut self) {
+        if self.qa {
+            eprintln!("qa: float_vanished vanishing={} open={}", self.float.vanishing, self.float.open);
+        }
+        if !self.float.vanishing {
+            return;
+        }
+        self.float.vanishing = false;
+        if !self.fsim() && !self.float.hwnd.is_invalid() && !self.float.open {
+            unsafe {
+                let r = ShowWindow(self.float.hwnd, SW_HIDE);
+                if self.qa {
+                    eprintln!("qa: hidden {:?} prev {:?} visible now {} style {:x}", self.float.hwnd, r, IsWindowVisible(self.float.hwnd).as_bool(), GetWindowLongPtrW(self.float.hwnd, GWL_STYLE));
+                }
+            }
+        }
+        if let Some(vis) = &self.float.vis {
+            let _ = vis.phone.SetClip(None::<&windows::UI::Composition::CompositionClip>);
+            let _ = vis.root.SetOpacity(1.0);
+        }
+        self.float.place();
     }
 
     /// Put back: the phone returns to Start (window hidden, WebView2 gone, nothing animates).
-    pub(in crate::ui) fn float_close(&mut self) {
+    pub(in crate::ui) fn float_close(&mut self) { self.float_close_with(true) }
+
+    fn float_close_with(&mut self, animate: bool) {
         if !self.float.open && self.float.d.is_none() {
             return;
         }
         let sim = self.fsim();
+        // fold back into the island when the phone was resting on screen (not mid-drag, not from the liquid)
+        let fold = animate && !sim && !self.float.hwnd.is_invalid() && self.float.d.is_none() && self.float.open
+            && unsafe { IsWindowVisible(self.float.hwnd).as_bool() };
+        if fold {
+            if let Some(m) = &self.float.mirror {
+                let r = self.float_mirror_rect();
+                super::mirror::round(m.hwnd(), r.right - r.left, r.bottom - r.top, 0, false); // a WebView cannot fold
+            }
+            self.float_bloom(false);
+        }
+        if self.qa {
+            eprintln!("qa: float_close fold={fold} open={} d={}", self.float.open, self.float.d.is_some());
+        }
         let f = &mut self.float;
         f.open = false;
         f.s.open = false;
+        f.vanishing = fold;
         f.d = None;
         f.press_start = None;
         f.clear_goo();
@@ -387,11 +572,19 @@ impl App {
         f.hover = None;
         f.focus = None;
         f.overlay = false;
+        f.wrect = None;
         if !sim && !f.hwnd.is_invalid() {
             unsafe {
                 let _ = KillTimer(f.hwnd, T_FCLOCK);
                 let _ = KillTimer(f.hwnd, T_FCARET);
-                let _ = ShowWindow(f.hwnd, SW_HIDE);
+                if fold {
+                    let _ = SetTimer(f.hwnd, T_FHIDE, BLOOM_OUT_MS as u32 + 20, None);
+                } else {
+                    let _ = ShowWindow(f.hwnd, SW_HIDE);
+                }
+                if !f.lhwnd.is_invalid() {
+                    let _ = ShowWindow(f.lhwnd, SW_HIDE);
+                }
             }
         }
         self.float.place();
@@ -451,6 +644,11 @@ impl App {
         if call != self.float.last_call {
             self.float.last_call = call;
             self.float_place_window(false);
+        }
+        // "Phone not connected" goes away by itself once the phone links again
+        if matches!(self.float.mstate, MState::Offline(_)) && self.float.mirror.is_none() && self.sc.m.phone.link == sys::phone::Link::Connected {
+            self.float.mstate = MState::Off;
+            self.float_sync_mirror();
         }
         self.float_redraw();
     }
@@ -557,12 +755,15 @@ impl App {
         self.float.begin_out(src, panel, a.x, a.y);
         self.float_window();
         self.float.overlay = true;
+        self.float.wrect = None;
         self.float_redraw();
         self.float_place_window(true);
         if let Some(vis) = &self.float.vis {
             let _ = vis.root.StopAnimation(&HSTRING::from("Opacity"));
             let _ = vis.root.SetOpacity(1.0);
+            let _ = vis.phone.SetClip(None::<&windows::UI::Composition::CompositionClip>);
         }
+        self.float.vanishing = false;
         // Start dims while dragging; the vacated phone dims more
         let _ = self.sc.bloom.SetOpacity(0.35);
         let _ = self.sc.enter.SetOpacity(0.5);
@@ -588,7 +789,9 @@ impl App {
             return;
         }
         let l = self.float.local(q);
+        let retry = self.float.mstate.retry();
         let t = match self.float.hit_local(l.x, l.y) {
+            Some(FT::Surface) if retry => Some(FT::Surface), // the state screen's "Try again"
             Some(FT::Grip) | Some(FT::Surface) | Some(FT::Ph(Ph::Face)) | Some(FT::Ph(Ph::Stack)) | None => None,
             other => other,
         };
@@ -697,20 +900,13 @@ impl App {
                 }
             }
             FT::Surface => {
-                if matches!(self.float.mstate, MState::Failed(_)) {
+                // the native state screen (the live page takes its own clicks): a click retries when that helps
+                let _ = local;
+                if self.float.mstate.retry() {
                     self.float_mirror_destroy();
                     self.float_sync_mirror();
                 }
-                // placeholder: a tap ripple where it was clicked (the live page shows its own)
-                let l = self.float.lay();
-                let sp = p((local.x - l.screen.left) / l.k, (local.y - l.screen.top) / l.k);
-                self.float.ripple = Some((sp, self.float.now()));
                 self.float_redraw();
-                if !self.fsim() {
-                    unsafe {
-                        let _ = SetTimer(self.float.hwnd, T_FRIPPLE, 400, None);
-                    }
-                }
             }
             FT::Ph(x) => self.float_phone_action(x),
             FT::Grip => {}
@@ -873,11 +1069,12 @@ impl App {
             f.push_goo(g);
             f.place();
         }
+        self.float_follow();
         let evs = std::mem::take(&mut self.float.events);
         for e in evs {
             match e {
                 Ev::CloseStart => {
-                    self.hide();
+                    self.hide_now(); // the phone left: Start goes at once (it is dimmed under the drag)
                     if self.qa {
                         let _ = self.sc.bloom.SetIsVisible(false);
                     }
@@ -901,7 +1098,7 @@ impl App {
                     self.float_sync_mirror();
                     self.float_sync_bar();
                 }
-                Ev::Close => self.float_close(),
+                Ev::Close => self.float_close_with(false), // it already went home through the liquid
                 Ev::BarChanged => self.float_sync_bar(),
             }
         }
@@ -913,8 +1110,10 @@ impl App {
         let f = &self.float;
         let l = f.lay();
         let d = f.mon.dpi;
-        let x = ((f.v.px + l.screen.left - f.org.x) * d).round() as i32;
-        let y = ((f.v.py + l.screen.top - f.org.y) * d).round() as i32;
+        // compact: the phone sits a fixed margin inside its window (place())
+        let (ox, oy) = if f.compact { (MX, MT) } else { (f.v.px - f.org.x, f.v.py - f.org.y) };
+        let x = ((ox + l.screen.left) * d).round() as i32;
+        let y = ((oy + l.screen.top) * d).round() as i32;
         RECT { left: x, top: y, right: x + (l.screen.width * d).round() as i32, bottom: y + (l.screen.height * d).round() as i32 }
     }
 
@@ -922,11 +1121,33 @@ impl App {
         let r = self.float_mirror_rect();
         let l = self.float.lay();
         let rad = ((if l.base_w > l.base_h { 28.0 } else { 34.0 }) * self.float.mon.dpi) as i32;
+        let live = self.float.mstate.live();
         if let Some(m) = &self.float.mirror {
             m.set_bounds(r);
-            super::mirror::round(m.hwnd(), r.right - r.left, r.bottom - r.top, rad);
+            super::mirror::round(m.hwnd(), r.right - r.left, r.bottom - r.top, rad, live);
             m.parent_moved();
         }
+    }
+
+    /// A new mirror state: the page is revealed only while Live, every other state is our own screen.
+    fn float_mstate(&mut self, st: MState) {
+        if st == self.float.mstate {
+            return;
+        }
+        if self.qa {
+            eprintln!("qa: mirror state {:?} -> {st:?}", self.float.mstate);
+        }
+        let reveal = st.live() != self.float.mstate.live();
+        self.float.mstate = st;
+        if reveal {
+            self.float_mirror_bounds();
+            if self.float.mstate.live() {
+                if let Some(m) = &self.float.mirror {
+                    m.focus(); // typing goes to the phone while the mirror shows
+                }
+            }
+        }
+        self.float_redraw();
     }
 
     fn float_mirror_destroy(&mut self) {
@@ -935,6 +1156,12 @@ impl App {
         }
         self.float.mgen = self.float.mgen.wrapping_add(1);
         self.float.mstate = MState::Off;
+        self.float.mpage = false;
+        if !self.fsim() && !self.float.hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(self.float.hwnd, T_FPAGE);
+            }
+        }
     }
 
     /// The WebView2 exists only while Mirror is shown on an open floating phone.
@@ -949,19 +1176,21 @@ impl App {
         if self.fsim() || self.float.hwnd.is_invalid() {
             return;
         }
-        if self.float.mirror.is_none() && !matches!(self.float.mstate, MState::Failed(_)) {
+        if self.float.mirror.is_none() && !self.float.mstate.retry() {
             if !sys::mirror::available() {
-                self.float.mstate = MState::Failed("WebView2 is not installed".into());
-                return self.float_redraw();
+                return self.float_mstate(MState::Failed("WebView2 is not installed".into()));
+            }
+            // the phone is not linked to this PC: say so (and retry by itself once it is, float_refresh)
+            if !self.float.qa_agent && self.sc.m.phone.link == sys::phone::Link::Offline {
+                return self.float_mstate(MState::Offline(String::new()));
             }
             let r = self.float_mirror_rect();
             let Ok(m) = sys::mirror::Mirror::create(self.float.hwnd, r) else {
-                self.float.mstate = MState::Failed("Could not create the mirror".into());
-                return self.float_redraw();
+                return self.float_mstate(MState::Failed("Could not create the mirror".into()));
             };
             self.float.mgen = self.float.mgen.wrapping_add(1);
             let gen = self.float.mgen;
-            let main = self.host.hwnd.0 as isize;
+            let main = if self.qa { self.float.hwnd.0 as isize } else { self.host.hwnd.0 as isize };
             m.on_event(Box::new(move |e| {
                 MEV.with(|q| q.borrow_mut().push((gen, e)));
                 unsafe {
@@ -969,8 +1198,9 @@ impl App {
                 }
             }));
             self.float.mirror = Some(m);
-            self.float.mstate = MState::Connecting;
-            let qa_log = self.effect("float mirror panel_open".into());
+            self.float.mpage = false;
+            self.float.mstate = MState::Connecting("Asking PCTracker".into());
+            let qa_log = self.effect("float mirror panel_open".into()) && !self.float.qa_agent;
             if !qa_log { self.hub.request_panel(PanelView::Mirror, self.float.pkg.clone(), Box::new(move |r| {
                 *PANEL.lock().unwrap() = Some((gen, r));
                 unsafe {
@@ -981,27 +1211,32 @@ impl App {
             self.float_redraw();
         }
         if let Some(m) = &self.float.mirror {
-            if self.float.overlay { m.hide() } else { m.show() }
+            m.show(); // the page itself stays clipped away (empty region) until it reports live
         }
     }
 
     fn float_panel_result(&mut self) {
         let Some((gen, r)) = PANEL.lock().unwrap().take() else { return };
+        if self.qa {
+            eprintln!("qa: panel result gen {gen} (current {}): {r:?}", self.float.mgen);
+        }
         if gen != self.float.mgen {
             return;
         }
         match (r, &self.float.mirror) {
             (Ok(url), Some(m)) => {
                 if let Err(e) = m.navigate(&url) {
-                    self.float.mstate = MState::Failed(e);
+                    sys::life::log(&format!("mirror: {e}"));
+                    return self.float_mstate(MState::Failed("Could not open the phone's screen".into()));
                 }
+                return self.float_mstate(MState::Connecting("Opening the phone's screen".into()));
             }
             (Err(e), _) => {
                 sys::life::log(&format!("mirror: panel handshake failed: {e}"));
-                self.float.mstate = MState::Failed("The phone did not answer".into());
                 if let Some(m) = self.float.mirror.take() {
                     m.destroy();
                 }
+                return self.float_mstate(MState::Failed("PCTracker on this PC did not answer".into()));
             }
             _ => {}
         }
@@ -1011,28 +1246,55 @@ impl App {
     fn float_mirror_events(&mut self) {
         let evs: Vec<(u32, MirrorEvent)> = MEV.with(|q| std::mem::take(&mut *q.borrow_mut()));
         for (gen, e) in evs {
+            if self.qa {
+                eprintln!("qa: mirror event gen {gen} (current {}): {e:?}", self.float.mgen);
+            }
             if gen != self.float.mgen {
                 continue;
             }
             match e {
                 MirrorEvent::Ready | MirrorEvent::Blocked(_) => {}
                 MirrorEvent::Navigated { ok, url } => {
-                    if url.starts_with("http") {
-                        self.float.mstate = if ok { MState::Live } else { MState::Failed("Could not reach the phone".into()) };
+                    if !url.starts_with("http") {
+                        continue;
+                    }
+                    if !ok {
+                        self.float_mstate(MState::Failed("Could not reach PCTracker on this PC".into()));
+                    } else if !self.float.mpage && !self.fsim() && !self.float.hwnd.is_invalid() {
+                        // loaded; the page reveals itself by reporting "live" (never on load: it may be connecting)
+                        unsafe {
+                            let _ = SetTimer(self.float.hwnd, T_FPAGE, PAGE_WAIT_MS, None);
+                        }
+                    }
+                }
+                MirrorEvent::Message(json) => {
+                    if let Some((st, size)) = MState::from_page_size(&json) {
+                        self.float.mpage = true;
+                        self.float_mstate(st);
+                        // fit the frame to the phone (edge to edge); a rotated phone turns the frame
+                        if let Some((w, h)) = size {
+                            let r = screen_ratio(w, h);
+                            let land = w > h;
+                            if (r - self.float.s.ratio).abs() > 0.01 || land != self.float.s.land {
+                                self.float.s.ratio = r;
+                                self.float.s.land = land;
+                                self.float_layout_changed();
+                            }
+                        }
                     }
                 }
                 MirrorEvent::ProcessFailed => {
-                    self.float.mstate = MState::Failed("Mirror stopped".into());
                     if let Some(m) = self.float.mirror.take() {
                         m.destroy();
                     }
+                    self.float_mstate(MState::Failed("The mirror stopped unexpectedly".into()));
                 }
                 MirrorEvent::Failed(msg) => {
                     sys::life::log(&format!("mirror: {msg}"));
-                    self.float.mstate = MState::Failed("Mirror unavailable".into());
                     if let Some(m) = self.float.mirror.take() {
                         m.destroy();
                     }
+                    self.float_mstate(MState::Failed("The mirror is not available".into()));
                 }
             }
         }

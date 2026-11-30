@@ -53,6 +53,29 @@ pub fn body(p: &Painter, w: f32, h: f32, hung: bool) {
     }
 }
 
+/// Width of the battery read-out (text + bolt) at 12 px.
+fn battery_w(p: &Painter, m: &Model) -> f32 {
+    let Some(b) = m.phone.battery else { return 0.0 };
+    p.measure(&Text::new(&format!("{b}%"), 12.0, SIDE_TXT).tab()) + if m.phone.charging { 16.0 } else { 0.0 }
+}
+
+/// The floating phone's island width. Round 3: the phone's name must stay readable, so the pill gives up its
+/// decorative minimum (150, the bar's pill) first and shrinks toward its content (clock, icons, live dot); calls keep
+/// their own width (the sides are hidden then).
+pub fn float_island_w(p: &Painter, m: &Model, w: f32, live_dot: bool) -> f32 {
+    if m.call_ringing() || m.call_live() {
+        return phone::island_width(p, m);
+    }
+    let mut content = p.measure(&Text::new(&m.clock, 13.0, SIDE_TXT).w(600).tab()) + 26.0;
+    if m.phone.dnd { content += 22.0; }
+    if m.ringing { content += 22.0; }
+    if live_dot { content += 16.0; }
+    let full = content.max(150.0);
+    let nw = p.measure(&Text::new(&m.phone.name, 12.0, SIDE_TXT));
+    let need = (13.0 + nw).max(battery_w(p, m));
+    (w - 2.0 * 16.0 - 2.0 * need).clamp(content.max(64.0), full)
+}
+
 fn battery(p: &Painter, m: &Model, right: f32, cy: f32, size: f32, bolt: bool) -> f32 {
     let Some(b) = m.phone.battery else { return 0.0 };
     let t = format!("{b}%");
@@ -84,9 +107,18 @@ pub fn chrome(p: &Painter, m: &Model, l: &Lay, st: &ChromeState, iw: f32) -> Vec
             crate::sys::phone::Link::Reconnecting => phone::WARN,
             _ => Rgba::hex(0x6c7088),
         };
-        p.circle(10.0 + 3.5, 25.0, 3.5, ld);
-        let nm = Text::new(&m.phone.name, 12.0, SIDE_TXT);
-        p.clipped(23.0, 14.0, (side_w - 13.0).max(0.0), 22.0, 0.0, || p.text_mid(&nm, 23.0, 25.0, (side_w - 13.0).max(0.0)));
+        // the name first: the link dot goes, then the size steps down, and only then does it ellipsize
+        let mut nm = Text::new(&m.phone.name, 12.0, SIDE_TXT);
+        let nw = p.measure(&nm);
+        let dot = 13.0 + nw <= side_w;
+        if dot {
+            p.circle(10.0 + 3.5, 25.0, 3.5, ld);
+        } else if nw > side_w {
+            nm = Text::new(&m.phone.name, 11.0, SIDE_TXT);
+        }
+        let nx = if dot { 23.0 } else { 10.0 };
+        let nwid = (side_w - (nx - 10.0)).max(0.0);
+        p.clipped(nx, 14.0, nwid, 22.0, 0.0, || p.text_mid(&nm, nx, 25.0, nwid));
         p.clipped(w - 10.0 - side_w, 14.0, side_w.max(0.0), 22.0, 0.0, || {
             battery(p, m, w - 10.0, 25.0, 12.0, side_w >= 48.0);
         });
@@ -184,43 +216,59 @@ pub fn hub_screen(p: &Painter, m: &Model, ui: &phone::FaceUi, w: f32, h: f32) ->
     (out, mx)
 }
 
-/// Mirror placeholder (until sys::mirror hosts the agent's page): the phone's lock-screen look, labelled honestly.
-pub fn mirror_screen(p: &Painter, m: &Model, w: f32, h: f32, label: &str, dot: u32, ripple: Option<super::liquid::P>) {
-    let land = w > h;
-    p.fill(0.0, 0.0, w, h, 0.0, Rgba::hex(0x0b0f2e));
-    let b = p.radial(w * 0.7, h * 0.3, w.max(h) * 0.9, h, &[(0.0, Rgba::hex(0x2a3bb8)), (1.0, Rgba::hex(0x0b0f2e))]);
-    p.rrect(0.0, 0.0, w, h, 0.0, &b);
-    let shade = p.linear(0.0, 0.0, 0.0, h, &[(0.0, Rgba::rgba(8, 10, 40, 0.45)), (1.0, Rgba::rgba(8, 10, 40, 0.9))]);
-    p.rrect(0.0, 0.0, w, h, 0.0, &shade);
-    let fg = Rgba::hex(0xeef0f8);
-    p.text(&Text::new(&m.clock, 12.0, fg).w(600).tab(), 16.0, 12.0, 80.0, 18.0);
-    if let Some(bt) = m.phone.battery {
-        p.text(&Text::new(&format!("{bt}%"), 12.0, fg).w(600).right(), w - 96.0, 12.0, 80.0, 18.0);
+/// Where the state screen's spinner / glyph sits (screen-local, unzoomed): its centre.
+pub fn state_anchor(w: f32, h: f32) -> (f32, f32) { (w / 2.0, (h * 0.42).min(h / 2.0 - 30.0).max(56.0)) }
+
+/// The mirror's native state screen (never fake phone content): black, a glyph (or the spinner, a separate animated
+/// visual drawn by `spinner`), title, subtitle and, when it helps, "Try again" (the whole screen retries).
+pub fn state_screen(p: &Painter, w: f32, h: f32, scr: &super::mirror::Screen, hover: bool) {
+    p.fill(0.0, 0.0, w, h, 0.0, Rgba::hex(0x000000));
+    let (cx, cy) = state_anchor(w, h);
+    if !scr.spin && scr.glyph != '\0' {
+        p.circle(cx, cy, 28.0, Rgba::rgba(255, 255, 255, 0.07));
+        p.icon(scr.glyph, cx, cy, 22.0, Rgba::hex(0xc9cee4));
     }
-    let (clock_y, clock_s, gx, gy, gw, cols) = if land { (40.0, 44.0, 202.0, 50.0, w - 218.0, 6) } else { (50.0, 52.0, 16.0, 150.0, w - 32.0, 4) };
-    let cx_w = if land { 170.0 } else { w };
-    p.text(&Text::new(&m.clock, clock_s, fg).display().w(300).center().tab(), if land { 16.0 } else { 0.0 }, clock_y, cx_w, clock_s + 10.0);
-    // the phone's apps as the home grid (monograms)
-    let cw = gw / cols as f32;
-    for (i, a) in m.phone_apps.iter().take(if land { 12 } else { 16 }).enumerate() {
-        let (c, rr) = ((i % cols) as f32, (i / cols) as f32);
-        let x = gx + c * cw + cw / 2.0;
-        let y = gy + rr * 72.0;
-        p.circle(x, y + 22.0, 22.0, Rgba::hex(app_color(&a.label)));
-        let ch: String = a.label.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-        p.text_mid(&Text::new(&ch, 17.0, Rgba::hex(0xffffff)).w(700).center(), x - 22.0, y + 22.0, 44.0);
-        p.text(&Text::new(&a.label, 12.0, Rgba::hex(0xe6e9f7)).center(), x - cw / 2.0, y + 49.0, cw, 16.0);
+    let tw = (w - 40.0).max(60.0);
+    let mut y = cy + 44.0;
+    let title = Text::new(&scr.title, 15.0, Rgba::hex(0xf2f3fa)).w(600).center().lines(2, 20.0);
+    let th = p.text_height(&title, tw).min(40.0);
+    p.text(&title, (w - tw) / 2.0, y, tw, th + 2.0);
+    y += th + 6.0;
+    let sw = (w - 56.0).max(60.0);
+    let sub = Text::new(&scr.sub, 12.5, DIM).center().lines(3, 17.0);
+    let sh = p.text_height(&sub, sw).min(51.0);
+    p.text(&sub, (w - sw) / 2.0, y, sw, sh + 2.0);
+    y += sh + 18.0;
+    if scr.retry {
+        let t = Text::new("Try again", 12.5, Rgba::hex(0xffffff)).w(600);
+        let bw = p.measure(&t) + 46.0;
+        let bx = (w - bw) / 2.0;
+        p.fill(bx, y, bw, 32.0, 16.0, Rgba::rgba(255, 255, 255, if hover { 0.17 } else { 0.1 }));
+        p.icon('\u{E72C}', bx + 18.0, y + 16.0, 12.0, Rgba::hex(0xffffff));
+        p.text_mid(&t, bx + 30.0, y + 16.0, bw - 30.0);
     }
-    if let Some(q) = ripple {
-        p.circle(q.x, q.y, 30.0, Rgba::rgba(255, 255, 255, 0.3));
+}
+
+/// The connecting spinner (36x36): a faint track and a quarter arc; the compositor turns it (no CPU per frame).
+pub fn spinner(p: &Painter) {
+    use windows::Win32::Graphics::Direct2D::Common::*;
+    use windows::Win32::Graphics::Direct2D::*;
+    p.ring(4.0, 4.0, 28.0, 28.0, 14.0, 2.5, Rgba::rgba(255, 255, 255, 0.12));
+    let b: ID2D1Brush = p.brush(ACCENT).into();
+    let geo = p.path_geo(|s| unsafe {
+        s.BeginFigure(pt(18.0, 4.0), D2D1_FIGURE_BEGIN_HOLLOW);
+        s.AddArc(&D2D1_ARC_SEGMENT {
+            point: pt(32.0, 18.0),
+            size: D2D_SIZE_F { width: 14.0, height: 14.0 },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        s.EndFigure(D2D1_FIGURE_END_OPEN);
+    });
+    unsafe {
+        let props = D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
+        let style = p.g.d2d_factory.CreateStrokeStyle(&props, None).ok().and_then(|s| windows::core::Interface::cast::<ID2D1StrokeStyle>(&s).ok());
+        p.dc.DrawGeometry(&geo, &b, 2.5, style.as_ref());
     }
-    // status pill: what this screen is
-    let dot = Rgba::hex(dot);
-    let t = Text::new(label, 12.0, Rgba::hex(0xd3d7ea));
-    let tw = p.measure(&t).min(w - 60.0);
-    let pw = tw + 20.0 + 13.0;
-    let (px, py) = ((w - pw) / 2.0, h - 10.0 - 24.0);
-    p.fill(px, py, pw, 24.0, 12.0, Rgba::rgba(0, 0, 0, 0.55));
-    p.circle(px + 10.0 + 3.5, py + 12.0, 3.5, dot);
-    p.text_mid(&t, px + 23.0, py + 12.0, tw + 2.0);
 }

@@ -59,6 +59,9 @@ pub fn ws(tag: &str) {
 fn arg(args: &[String], k: &str, n: usize) -> Option<String> { args.iter().position(|a| a == k).and_then(|i| args.get(i + n).cloned()) }
 
 pub fn main(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--qa-mirror-live") {
+        return super::float::qa_real::run_mirror(args); // the real float window + WebView2 against a (fake) agent
+    }
     if args.iter().any(|a| a == "--qa-float-real") {
         return super::float::qa_real::run(args); // the real float window path, off-screen
     }
@@ -73,6 +76,7 @@ pub fn main(args: &[String]) -> i32 {
     let r = match arg(args, "--qa-keys", 1) {
         Some(script) => keys(&script, &out, w, h, args),
         None if super::float::qa::handles(&state) => super::float::qa::shoot(&state, &out, w, h, args), // round 2
+        None if ANIM_STATES.contains(&state.as_str()) => anim_shot(&state, &out, w, h, args), // round 3
         None => shoot(&state, &out, w, h, args),
     };
     match r {
@@ -286,7 +290,8 @@ fn keys(script: &str, out: &str, w: i32, h: i32, args: &[String]) -> Result<(), 
             }
             _ => return Err(format!("bad step {step}")),
         }
-        // settle animations (scroll/tilt) as the frame loop would
+        // settle animations (scroll/tilt, the bloom opening / collapsing) as the frame loop would
+        a.qa_frames(400.0);
         for _ in 0..90 {
             a.sc.step(16.7);
         }
@@ -295,6 +300,60 @@ fn keys(script: &str, out: &str, w: i32, h: i32, args: &[String]) -> Result<(), 
     }
     a.sc.entrance_clear();
     a.sc.paint_tilt();
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    capture::pump(300);
+    let (cw, ch, px) = capture::grab(&a.sc.g, &a.sc.root.cast().unwrap()).map_err(|e| format!("capture: {e:?}"))?;
+    capture::save_png(out, cw, ch, &px).map_err(|e| format!("png: {e:?}"))?;
+    Ok(())
+}
+
+/// Round 3 motion states, rendered at `--qa-t <ms>` on their timeline (60 Hz steps of the real frame code):
+///   open-anim      Start opening by pointer (320 ms); add --qa-kbd for the Win key's faster bloom (240 ms)
+///   close-anim     Start collapsing back into the island (t ms after the close; done at 180)
+///   reopen-anim    closed at 90 ms into the collapse, then reopened: t ms after the reopen (it turns around)
+///   launch-anim    the first tile launched: it lifts with a glow (compositor, 180 ms), then Start collapses
+/// Reduced motion: --qa-reduce (fades only).
+pub const ANIM_STATES: [&str; 4] = ["open-anim", "close-anim", "reopen-anim", "launch-anim"];
+
+fn anim_shot(state: &str, out: &str, w: i32, h: i32, args: &[String]) -> Result<(), String> {
+    let t: f32 = arg(args, "--qa-t", 1).and_then(|s| s.parse().ok()).unwrap_or(100.0);
+    let kbd = args.iter().any(|a| a == "--qa-kbd");
+    let (host, mut sc, hub) = setup("home", w, h, args)?;
+    if args.iter().any(|a| a == "--qa-reduce") {
+        sc.reduce_motion = true;
+    }
+    let hwnd = host.hwnd;
+    let mut a = app::App::new_qa(host, sc, hub);
+    match state {
+        "open-anim" => {
+            a.qa_open(!kbd);
+            a.qa_frames(t);
+        }
+        "close-anim" => {
+            a.qa_open(true);
+            a.qa_frames(400.0);
+            a.qa_hide();
+            a.qa_frames(t);
+        }
+        "reopen-anim" => {
+            a.qa_open(true);
+            a.qa_frames(400.0);
+            a.qa_hide();
+            a.qa_frames(90.0);
+            a.qa_open(!kbd);
+            a.qa_frames(t);
+        }
+        _ => {
+            a.qa_open(true);
+            a.qa_frames(400.0);
+            let first = a.sc.first_tile().ok_or("no tile")?;
+            a.activate(&first, false);
+            a.qa_frames(t);
+        }
+    }
+    println!("anim {state} t={t}: closing={} log: {}", a.qa_closing(), a.log.join("; "));
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }

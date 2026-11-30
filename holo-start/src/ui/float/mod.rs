@@ -44,9 +44,17 @@ pub enum Mode { #[default] Hub, Mirror }
 
 /// What is remembered in data_dir\settings.json ("float" key). x/y = physical screen px of the phone's top-left.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Saved { pub mode: Mode, pub x: i32, pub y: i32, pub land: bool, pub top: bool, pub size: usize, pub hung: bool, pub open: bool }
+pub struct Saved { pub mode: Mode, pub x: i32, pub y: i32, pub land: bool, pub top: bool, pub size: usize, pub hung: bool, pub open: bool,
+    /// the mirrored phone's screen, long side / short side (0 = not known yet: the 264x540 frame)
+    pub ratio: f32 }
 impl Default for Saved {
-    fn default() -> Self { Saved { mode: Mode::Hub, x: i32::MIN, y: i32::MIN, land: false, top: true, size: 1, hung: false, open: false } }
+    fn default() -> Self { Saved { mode: Mode::Hub, x: i32::MIN, y: i32::MIN, land: false, top: true, size: 1, hung: false, open: false, ratio: 0.0 } }
+}
+
+/// The mirror frame's long/short ratio for a phone stream of w x h px (either orientation), kept to sane phones.
+pub fn screen_ratio(w: u32, h: u32) -> f32 {
+    let (a, b) = (w.max(h) as f32, w.min(h).max(1) as f32);
+    (a / b).clamp(1.6, 2.35)
 }
 
 /// Everything you can point at on the floating phone.
@@ -87,8 +95,15 @@ pub struct View { pub px: f32, pub py: f32, pub s: f32, pub ox: f32, pub oy: f32
 pub struct Lay { pub w: f32, pub h: f32, pub k: f32, pub screen: R, pub base_w: f32, pub base_h: f32, pub nav_y: Option<f32> }
 
 pub struct Vis {
+    /// the phone window's tree (ML -> client px with the window origin `org`)
     pub root: ContainerVisual,
     pub space: ContainerVisual,
+    /// Round 3: the liquid window's tree (neck, socket blob, magnet glow + outline, QA bar stand-in). The liquid lives
+    /// in its own monitor-sized window shown only while it is on screen, so the phone's window never has to resize.
+    pub lroot: ContainerVisual,
+    pub lspace: ContainerVisual,
+    /// the magnet outline again, in the phone window (above the phone, where they overlap; shares the geometry)
+    pub mag2: ShapeVisual,
     pub goo: ShapeVisual,
     pub goo_geo: CompositionPathGeometry,
     /// the neck shape (hidden by scale 0 while there is no liquid: SetPath(null) crashes dcomp, see push_goo)
@@ -101,6 +116,8 @@ pub struct Vis {
     pub chrome: SpriteVisual,
     pub screen_c: ContainerVisual,
     pub screen: SpriteVisual,
+    /// the mirror's connecting spinner (rotated by the compositor while visible)
+    pub spin: SpriteVisual,
     pub isl: SpriteVisual,
     pub ring: SpriteVisual,
     pub mag: ShapeVisual,
@@ -117,7 +134,17 @@ pub struct Float {
     pub mon: Mon,
     /// window origin in ML; overlay = the window covers the whole monitor (liquid drags)
     pub org: P,
+    /// the liquid window is up (a drag with liquid / magnet on screen)
     pub overlay: bool,
+    /// the real phone window follows the phone (false in the off-screen QA render: one root = the monitor)
+    pub compact: bool,
+    /// put back / hidden: the phone is folding back into its island; the window hides when that ends (T_FHIDE)
+    pub vanishing: bool,
+    /// the liquid window (monitor-sized, click-through, shown only during drags) and its target
+    pub lhwnd: HWND,
+    pub ltarget: Option<DesktopWindowTarget>,
+    /// the phone window's last applied rect (physical px): moved only when it changes
+    pub wrect: Option<(i32, i32, i32, i32)>,
     pub v: View,
     pub d: Option<engine::Drag>,
     pub ptr: P,
@@ -138,6 +165,7 @@ pub struct Float {
     pub reduce_motion: bool,
     pub caret: bool,
     pub ring_on: bool,
+    pub spin_on: bool,
     pub mirror: Option<mirror::Host>,
     pub pkg: Option<String>,
     pub ripple: Option<(P, f64)>,
@@ -159,12 +187,16 @@ pub struct Float {
     /// Start: pointer went down on the phone body here (physical screen px); a drag-out starts after 10 px
     pub press_start: Option<(i32, i32)>,
     pub mstate: mirror::MState,
+    /// the page has reported its state at least once (a bare-mode agent page)
+    pub mpage: bool,
     pub mgen: u32,
     pub bar_sent: Option<bool>,
     /// QA: a fixed clock (ms) so frames are deterministic
     pub qa_now: Option<f64>,
     /// QA `--qa-float-real`: the real window path, on a fake monitor outside every real one
     pub real: bool,
+    /// QA `--qa-mirror-live`: do the real panel handshake (a QA fake agent answers in the fixture PCTracker dir)
+    pub qa_agent: bool,
     pub last_call: crate::sys::phone::CallState,
 }
 
@@ -173,22 +205,26 @@ impl Float {
         let s = if qa { Saved::default() } else { load() };
         Float {
             hwnd: HWND::default(), target: None, qa, s, open: false, mon: Mon { rect: RECT { left: 0, top: 0, right: 1536, bottom: 864 }, dpi: 1.0 },
-            org: p(0.0, 0.0), overlay: false, v: View { px: 0.0, py: 0.0, s: 1.0, ox: 0.0, oy: 0.0, op: 1.0, wob: 0.0 }, d: None, ptr: p(0.0, 0.0),
+            org: p(0.0, 0.0), overlay: false, compact: false, vanishing: false, lhwnd: HWND::default(), ltarget: None, wrect: None, v: View { px: 0.0, py: 0.0, s: 1.0, ox: 0.0, oy: 0.0, op: 1.0, wob: 0.0 }, d: None, ptr: p(0.0, 0.0),
             vis: None, hover: None, focus: None, focus_vis: false, pressed: None, hits: Vec::new(), tip: None, tab: Tab::Alerts, scroll: 0.0, scroll_max: 0.0,
-            isl_cache: None, events: Vec::new(), t0: Instant::now(), reduce_motion: false, caret: true, ring_on: false, mirror: None, pkg: None,
+            isl_cache: None, events: Vec::new(), t0: Instant::now(), reduce_motion: false, caret: true, ring_on: false, spin_on: false, mirror: None, pkg: None,
             ripple: None, n: [Vec::new(), Vec::new(), Vec::new()], pud_r: None, mag: Vec::new(), goo_op: 1.0, magnet_on: false, mirror_ok: true,
             fake_bar: false, hung_vis: false, body_drawn: None, magnet_want: None,
-            press_start: None, mstate: mirror::MState::Off, mgen: 0, bar_sent: None, qa_now: None, real: false, last_call: Default::default(),
+            press_start: None, mstate: mirror::MState::Off, mpage: false, mgen: 0, bar_sent: None, qa_now: None, real: false, qa_agent: false, last_call: Default::default(),
         }
     }
     pub fn now(&self) -> f64 { self.qa_now.unwrap_or_else(|| self.t0.elapsed().as_secs_f64() * 1000.0) }
     pub fn liquid(&self) -> bool { !self.reduce_motion }
     pub fn hung_open(&self) -> bool { self.open && self.s.hung }
+    /// Mirror mode with the phone's frames on screen (the island shows the red privacy dot).
+    pub fn mirror_live(&self) -> bool { self.s.mode == Mode::Mirror && self.mstate.live() }
 
     pub fn lay(&self) -> Lay {
         let k = SIZES[self.s.size.min(2)];
         let mirror = self.s.mode == Mode::Mirror;
-        let (bw, bh) = if mirror && self.s.land { (540.0, 264.0) } else { (264.0, 540.0) };
+        // Mirror: the screen takes the phone's own proportions (edge to edge, no bars); 264 wide like the hub
+        let long = if mirror && self.s.ratio > 0.0 { (264.0 * self.s.ratio).round() } else { 540.0 };
+        let (bw, bh) = if mirror && self.s.land { (long, 264.0) } else { (264.0, long) };
         let (sw, sh) = (bw * k, bh * k);
         let w = (sw + 16.0).max(if mirror { 268.0 } else { 240.0 });
         let nav_y = mirror.then_some(SCREEN_Y + sh + 8.0);
@@ -269,12 +305,15 @@ impl Float {
         let root = g.container();
         let space = g.container();
         root.Children().unwrap().InsertAtTop(&space).unwrap();
+        let lroot = g.container();
+        let lspace = g.container();
+        lroot.Children().unwrap().InsertAtTop(&lspace).unwrap();
         let fake_pill = g.sprite(150.0, 34.0, |pt| {
             pt.fill(0.0, 0.0, 150.0, 34.0, 17.0, Rgba::rgba(18, 18, 24, 0.92));
             pt.text_mid(&Text::new("20:30", 13.0, Rgba::hex(0xe8e8e8)).w(600).center(), 0.0, 17.0, 150.0);
         });
         fake_pill.SetIsVisible(false).unwrap();
-        space.Children().unwrap().InsertAtTop(&fake_pill).unwrap();
+        lspace.Children().unwrap().InsertAtTop(&fake_pill).unwrap();
         // the liquid: one path geometry (all necks) + the socket blob, filled with the body colour
         let goo = c.CreateShapeVisual().unwrap();
         goo.SetSize(Vector2 { X: 8192.0, Y: 8192.0 }).unwrap();
@@ -287,11 +326,11 @@ impl Float {
         let pud = c.CreateSpriteShapeWithGeometry(&pud_geo).unwrap();
         pud.SetFillBrush(&fill).unwrap();
         goo.Shapes().unwrap().Append(&pud).unwrap();
-        space.Children().unwrap().InsertAtTop(&goo).unwrap();
+        lspace.Children().unwrap().InsertAtTop(&goo).unwrap();
         // the island glow of the magnet preview
         let glow = g.sprite(1.0, 1.0, |_| {});
         glow.SetOpacity(0.0).unwrap();
-        space.Children().unwrap().InsertAtTop(&glow).unwrap();
+        lspace.Children().unwrap().InsertAtTop(&glow).unwrap();
         // the phone
         let phone = g.container();
         let body = g.sprite(1.0, 1.0, |_| {});
@@ -308,6 +347,10 @@ impl Float {
         let screen_c = g.container();
         let screen = g.sprite(1.0, 1.0, |_| {});
         screen_c.Children().unwrap().InsertAtTop(&screen).unwrap();
+        let spin = g.sprite_at(36.0, 36.0, 2.0, draw::spinner);
+        spin.SetCenterPoint(v3(18.0, 18.0, 0.0)).unwrap();
+        spin.SetIsVisible(false).unwrap();
+        screen_c.Children().unwrap().InsertAtTop(&spin).unwrap();
         phone.Children().unwrap().InsertAtTop(&screen_c).unwrap();
         let ring = g.sprite(1.0, 1.0, |_| {});
         ring.SetOpacity(0.0).unwrap();
@@ -323,8 +366,16 @@ impl Float {
         ms.SetStrokeBrush(&c.CreateColorBrushWithColor(Rgba::rgba(160, 172, 255, 0.85).ui()).unwrap()).unwrap();
         ms.SetStrokeThickness(1.5).unwrap();
         mag.Shapes().unwrap().Append(&ms).unwrap();
-        space.Children().unwrap().InsertAtTop(&mag).unwrap();
-        self.vis = Some(Vis { root, space, goo, goo_geo, goo_sh: sh, pud_geo, pud, glow, phone, body, chrome, screen_c, screen, isl, ring, mag, mag_geo, fake_pill });
+        lspace.Children().unwrap().InsertAtTop(&mag).unwrap();
+        let mag2 = c.CreateShapeVisual().unwrap();
+        mag2.SetSize(Vector2 { X: 8192.0, Y: 8192.0 }).unwrap();
+        let ms2 = c.CreateSpriteShapeWithGeometry(&mag_geo).unwrap();
+        ms2.SetStrokeBrush(&c.CreateColorBrushWithColor(Rgba::rgba(160, 172, 255, 0.85).ui()).unwrap()).unwrap();
+        ms2.SetStrokeThickness(1.5).unwrap();
+        mag2.Shapes().unwrap().Append(&ms2).unwrap();
+        mag2.SetIsVisible(false).unwrap();
+        space.Children().unwrap().InsertAtTop(&mag2).unwrap();
+        self.vis = Some(Vis { root, space, lroot, lspace, mag2, goo, goo_geo, goo_sh: sh, pud_geo, pud, glow, phone, body, chrome, screen_c, screen, spin, isl, ring, mag, mag_geo, fake_pill });
     }
 
     /// Raster helper: draw a sprite at this monitor's DPI (the scene's Gfx keeps Start's scale).
@@ -365,11 +416,11 @@ impl Float {
         m.tab = self.tab;
         m.stack_scroll = self.scroll;
         let caret = self.caret;
-        let (mlabel, mdot) = self.mstate.label(self.qa);
-        let ripple = self.ripple.map(|(q, _)| q);
+        let scr = self.mstate.screen(&m.phone.name);
+        let retry_hover = self.hover == Some(FT::Surface);
         self.paint(g, &screen, l.base_w, l.base_h, l.k, |pt| {
             if mirror {
-                draw::mirror_screen(pt, m, l.base_w, l.base_h, &mlabel, mdot, ripple);
+                draw::state_screen(pt, l.base_w, l.base_h, &scr, retry_hover);
             } else {
                 let lookup = |_: &str| None;
                 let ui = super::phone::FaceUi { hover: hv.as_ref(), focus: fo.as_ref(), phone_icons: &lookup, caret };
@@ -392,8 +443,34 @@ impl Float {
             hits.insert(0, (l.screen, FT::Surface));
         }
         self.hits = hits;
+        self.set_spinner(g, mirror && scr.spin && self.open);
         self.redraw_island(g, m);
         self.place();
+    }
+
+    /// The connecting spinner: shown and turning only while a mirror connects (nothing animates otherwise, D4).
+    pub fn set_spinner(&mut self, g: &Gfx, on: bool) {
+        let l = self.lay();
+        let Some(vis) = &self.vis else { return };
+        let (ax, ay) = draw::state_anchor(l.base_w, l.base_h);
+        let _ = vis.spin.SetOffset(v3(ax * l.k - 18.0, ay * l.k - 18.0, 0.0));
+        let _ = vis.spin.SetScale(v3(l.k, l.k, 1.0));
+        if on == self.spin_on {
+            return;
+        }
+        self.spin_on = on;
+        let _ = vis.spin.SetIsVisible(on);
+        let key = windows::core::HSTRING::from("RotationAngleInDegrees");
+        let _ = vis.spin.StopAnimation(&key);
+        if on && !self.reduce_motion {
+            let a = g.comp.CreateScalarKeyFrameAnimation().unwrap();
+            let lin = g.comp.CreateLinearEasingFunction().unwrap();
+            a.InsertKeyFrame(0.0, 0.0).unwrap();
+            a.InsertKeyFrameWithEasingFunction(1.0, 360.0, &lin).unwrap();
+            a.SetDuration(windows::Foundation::TimeSpan::from(std::time::Duration::from_millis(900))).unwrap();
+            a.SetIterationBehavior(AnimationIterationBehavior::Forever).unwrap();
+            let _ = vis.spin.StartAnimation(&key, &a);
+        }
     }
 
     /// The body shape (with the fillet ears when hung); only when the look or the size changed.
@@ -413,10 +490,9 @@ impl Float {
 
     pub fn island_w(&self, g: &Gfx, m: &Model) -> f32 {
         let mut w = 150.0;
-        g.measure_with(|pt| w = super::phone::island_width(pt, m));
-        if self.s.mode == Mode::Mirror && !m.call_ringing() {
-            w += 16.0;
-        }
+        let pw = self.lay().w;
+        let live = self.mirror_live();
+        g.measure_with(|pt| w = draw::float_island_w(pt, m, pw, live));
         w
     }
 
@@ -426,13 +502,17 @@ impl Float {
         let l = self.lay();
         let w = self.island_w(g, m);
         let pad = 20.0;
-        let mirror = self.s.mode == Mode::Mirror;
+        let mirror = self.mirror_live();
         let vis = self.vis.as_ref().unwrap();
         let (isl, ring) = (vis.isl.clone(), vis.ring.clone());
         self.paint(g, &isl, w + 2.0 * pad, 34.0 + 2.0 * pad, 1.0, |pt| {
-            super::phone::draw_island(pt, m, w, pad);
-            if mirror && !m.call_ringing() {
+            if mirror && !m.call_ringing() && !m.call_live() {
+                // the live dot gets its own slot at the right end; the clock stays centred in the rest
+                pt.fill(pad, pad, w, 34.0, 17.0, Rgba::hex(0x000000));
+                super::phone::draw_island(pt, m, w - 16.0, pad);
                 pt.circle(pad + w - 16.0, pad + 17.0, 3.5, Rgba::hex(0xff5a6a));
+            } else {
+                super::phone::draw_island(pt, m, w, pad);
             }
         });
         isl.SetOffset(v3((l.w - w) / 2.0 - pad, 8.0 - pad, 0.0)).unwrap();
@@ -470,25 +550,37 @@ impl Float {
     /// Stop the ring loops (nothing animates while the phone is closed, D4).
     pub fn stop_loops(&mut self) {
         if let Some(vis) = &self.vis {
+            let _ = vis.spin.StopAnimation(&windows::core::HSTRING::from("RotationAngleInDegrees"));
+            let _ = vis.spin.SetIsVisible(false);
             let _ = vis.ring.StopAnimation(&windows::core::HSTRING::from("Opacity"));
             let _ = vis.ring.StopAnimation(&windows::core::HSTRING::from("Scale"));
             let _ = vis.ring.SetOpacity(0.0);
         }
         self.ring_on = false;
+        self.spin_on = false;
     }
 
     /// Push the view transform, the window origin and this frame's liquid to Composition.
     pub fn place(&mut self) {
         let now = self.now();
         let wob = self.wobble(now);
-        let Some(vis) = &self.vis else { return };
         let dpi = self.mon.dpi;
+        let mut v = self.v;
+        if self.compact {
+            // the window moves with the phone: snap the phone to device px and put the window origin a fixed margin
+            // away, so the phone's content never moves inside its window (DWM moves window + WebView child together)
+            v.px = (v.px * dpi).round() / dpi;
+            v.py = (v.py * dpi).round() / dpi;
+            self.org = p(v.px - MX, v.py - MT);
+        }
+        let Some(vis) = &self.vis else { return };
         vis.space.SetTransformMatrix((M4::s(dpi, dpi, 1.0) * M4::t(-self.org.x, -self.org.y, 0.0)).comp()).unwrap();
-        let v = self.v;
-        let s = v.s * wob;
+        vis.lspace.SetTransformMatrix(M4::s(dpi, dpi, 1.0).comp()).unwrap();
+        // a live WebView cannot follow a scale: no wobble while the mirror's page is up
+        let s = v.s * if self.mirror.is_some() { 1.0 } else { wob };
         vis.phone.SetTransformMatrix((M4::t(v.px, v.py, 0.0) * M4::s(s, s, 1.0).about(v.ox, v.oy, 0.0)).comp()).unwrap();
         vis.phone.SetOpacity(v.op.clamp(0.0, 1.0)).unwrap();
-        vis.phone.SetIsVisible(self.open).unwrap();
+        vis.phone.SetIsVisible(self.open || self.vanishing).unwrap();
         // QA stand-in for the bar's pill (hidden while our own pill replaces it)
         vis.fake_pill.SetIsVisible(self.fake_bar && !(self.open && self.hung_vis)).unwrap();
         let fp = vis.fake_pill.clone();
@@ -531,9 +623,11 @@ impl Float {
             Some(pa) => {
                 let _ = vis.mag_geo.SetPath(pa);
                 let _ = vis.mag.SetIsVisible(true);
+                let _ = vis.mag2.SetIsVisible(true);
             }
             None => {
                 let _ = vis.mag.SetIsVisible(false); // never SetPath(null), see above
+                let _ = vis.mag2.SetIsVisible(false);
             }
         }
     }
@@ -623,6 +717,7 @@ pub fn load() -> Saved {
     s.size = i("size").unwrap_or(1).clamp(0, 2) as usize;
     s.hung = b("hung").unwrap_or(false);
     s.open = b("open").unwrap_or(false);
+    s.ratio = f.get("ratio").and_then(|x| x.as_f64()).map(|r| (r as f32).clamp(1.6, 2.35)).unwrap_or(0.0);
     s
 }
 
@@ -636,6 +731,9 @@ pub fn save(s: &Saved) {
         "mode": if s.mode == Mode::Mirror { "mirror" } else { "hub" },
         "land": s.land, "top": s.top, "size": s.size, "hung": s.hung, "open": s.open,
     });
+    if s.ratio > 0.0 {
+        f["ratio"] = serde_json::json!((s.ratio * 1000.0).round() / 1000.0);
+    }
     if s.x != i32::MIN {
         f["x"] = s.x.into();
         f["y"] = s.y.into();

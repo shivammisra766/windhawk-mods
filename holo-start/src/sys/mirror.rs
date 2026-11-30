@@ -53,6 +53,8 @@ pub enum MirrorEvent {
     ProcessFailed,
     /// Creation failed (runtime or loader missing, ...); the Mirror is unusable, destroy it.
     Failed(String),
+    /// The page posted a message (`chrome.webview.postMessage(obj)`), as JSON. Only from the allowed origin.
+    Message(String),
 }
 
 /// Current state of a Mirror.
@@ -71,6 +73,7 @@ const IID_NAV_COMPLETED: GUID = GUID::from_u128(0xd33a35bf_1c49_4f98_93ab_006e05
 const IID_NEW_WINDOW: GUID = GUID::from_u128(0xd4c185fe_c81c_4989_97af_2d3fa7ab5651);
 const IID_CAPTURE_DONE: GUID = GUID::from_u128(0x697e05e9_3d8f_45fa_96f4_8ffe1ededaf5);
 const IID_PROCESS_FAILED: GUID = GUID::from_u128(0x79e0aea4_990b_42d9_aa1d_0fcc2e5bc7f1);
+const IID_WEB_MESSAGE: GUID = GUID::from_u128(0x57213f19_00e6_49fa_8e07_898ea01ecbd2);
 
 // ICoreWebView2Environment
 const ENV_CREATE_CONTROLLER: usize = 3;
@@ -91,6 +94,7 @@ const WV_ADD_NAV_COMPLETED: usize = 15;
 const WV_ADD_FRAME_NAV_STARTING: usize = 17;
 const WV_ADD_PROCESS_FAILED: usize = 25;
 const WV_CAPTURE_PREVIEW: usize = 30;
+const WV_ADD_WEB_MESSAGE: usize = 34;
 const WV_GET_BROWSER_PID: usize = 37;
 const WV_ADD_NEW_WINDOW: usize = 44;
 // ICoreWebView2Settings
@@ -104,6 +108,9 @@ const NSA_GET_URI: usize = 3;
 const NSA_PUT_CANCEL: usize = 8;
 // ICoreWebView2NavigationCompletedEventArgs
 const NCA_GET_IS_SUCCESS: usize = 3;
+// ICoreWebView2WebMessageReceivedEventArgs
+const WMA_GET_SOURCE: usize = 3;
+const WMA_GET_JSON: usize = 4;
 // ICoreWebView2NewWindowRequestedEventArgs
 const NWA_GET_URI: usize = 3;
 const NWA_PUT_HANDLED: usize = 6;
@@ -812,6 +819,26 @@ fn on_controller(w: &Weak<RefCell<Inner>>, hr: HRESULT, ctrl: *mut c_void) {
             })),
         );
         wv.add_handler(WV_ADD_NAV_COMPLETED, h);
+    }
+    {
+        // the page's state reports (bare mirror page); anything not from the allowed origin is dropped
+        let w2 = w.clone();
+        let h = new_handler(
+            IID_WEB_MESSAGE,
+            Cb::PtrPtr(Box::new(move |_sender, args| {
+                let Some(args) = (unsafe { Com::borrowed(args) }) else { return };
+                let src = args.get_string(WMA_GET_SOURCE);
+                let origin = w2.upgrade().and_then(|rc| rc.borrow().origin.clone());
+                if origin.is_none() || local_origin(&src) != origin {
+                    return;
+                }
+                let json = args.get_string(WMA_GET_JSON);
+                if json.len() <= 4096 {
+                    emit(&w2, MirrorEvent::Message(json));
+                }
+            })),
+        );
+        wv.add_handler(WV_ADD_WEB_MESSAGE, h);
     }
     {
         let w2 = w.clone();

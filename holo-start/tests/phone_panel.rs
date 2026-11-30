@@ -52,9 +52,9 @@ fn wait_action(root: &Path) -> serde_json::Value {
 fn ticket_parse_and_url() {
     let t = parse_panel_ticket(&fx("phone_panel.json"), NONCE, now()).unwrap();
     assert_eq!(t, PanelTicket { port: 51234, ticket: "Tk-9_x.Z~".into(), exp_ms: 4102444800000 });
-    assert_eq!(panel_url(&t, PanelView::Mirror, Some("com.whatsapp")), "http://127.0.0.1:51234/open?t=Tk-9_x.Z~&view=mirror&pkg=com.whatsapp");
+    assert_eq!(panel_url(&t, PanelView::Mirror, Some("com.whatsapp")), "http://127.0.0.1:51234/open?t=Tk-9_x.Z~&view=mirror&bare=1&pkg=com.whatsapp");
     assert_eq!(panel_url(&t, PanelView::Hub, None), "http://127.0.0.1:51234/open?t=Tk-9_x.Z~");
-    assert_eq!(panel_url(&t, PanelView::Mirror, Some("bad pkg&x")), "http://127.0.0.1:51234/open?t=Tk-9_x.Z~&view=mirror");
+    assert_eq!(panel_url(&t, PanelView::Mirror, Some("bad pkg&x")), "http://127.0.0.1:51234/open?t=Tk-9_x.Z~&view=mirror&bare=1");
     // another nonce, URL-unsafe ticket, expired, bad port, garbled
     assert!(parse_panel_ticket(&fx("phone_panel.json"), "ffff", now()).is_none());
     assert!(parse_panel_ticket(&fx("phone_panel.json"), "", now()).is_none());
@@ -137,7 +137,7 @@ fn handshake_through_hub_and_timeout() {
     });
     let (tx, rx) = mpsc::channel();
     hub.request_panel(PanelView::Mirror, None, Box::new(move |r| tx.send(r).unwrap()));
-    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(), "http://127.0.0.1:40124/open?t=T2&view=mirror");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(), "http://127.0.0.1:40124/open?t=T2&view=mirror&bare=1");
     agent.join().unwrap();
     // no agent: times out
     let nonce = write_panel_open(&root, PanelView::Hub, None).unwrap();

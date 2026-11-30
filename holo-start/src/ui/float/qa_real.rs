@@ -181,6 +181,7 @@ fn start_press() -> (f32, f32) {
     app::qa_with(|a| {
         if !a.open {
             a.qa_open(false);
+            a.qa_frames(400.0);
         }
         let _ = a.sc.bloom.SetIsVisible(true);
         let s = a.sc.g.scale;
@@ -252,6 +253,7 @@ fn sequence(i: usize, mirror: bool) -> Result<(), String> {
     crumb(format!("#{i} put back"));
     click(FT::Back)?;
     settle(1000);
+    pump_for(300); // the fold back into the island (180 ms) ends, then the window hides
     let s = st();
     expect("put back", !s.open && !s.visible)?;
 
@@ -268,6 +270,7 @@ fn sequence(i: usize, mirror: bool) -> Result<(), String> {
     app::qa_with(|a| {
         if !a.open {
             a.qa_open(false);
+            a.qa_frames(400.0);
         }
     });
 
@@ -343,10 +346,13 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let log = app::qa_with(|a| std::mem::take(&mut a.log));
-    let fw = app::qa_with(|a| a.float.hwnd);
+    let (fw, lw) = app::qa_with(|a| (a.float.hwnd, a.float.lhwnd));
     println!("qa-float-real: effects logged: {}", log.len());
     let a = app::qa_uninstall();
     unsafe {
+        if !lw.is_invalid() {
+            let _ = DestroyWindow(lw);
+        }
         if !fw.is_invalid() {
             let _ = DestroyWindow(fw);
         }
@@ -357,4 +363,128 @@ pub fn run(args: &[String]) -> i32 {
         println!("qa-float-real: all {n} iteration(s) passed");
     }
     code
+}
+
+/// `--qa-mirror-live <outdir> [--qa-dir dir] [--qa-secs N] [--qa-move]`: the real floating phone in Mirror mode,
+/// off-screen, doing the REAL panel handshake against whatever answers in <qa-dir>\pctracker (the QA fake agent
+/// `qa\r3\tools\fakeagent.py` serving the real pc-agent page). Saves a window capture (composition + the WebView2
+/// child) every 250 ms as <outdir>\m-<ms>.png and logs every mirror state change. --qa-move: after 4 s, drag the
+/// phone by its grip in a circle for 2 s capturing EVERY frame as <outdir>\mv-<n>.png (glitch hunt, item 4).
+pub fn run_mirror(args: &[String]) -> i32 {
+    let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned());
+    let Some(out) = arg("--qa-mirror-live") else { return 2 };
+    let secs: f64 = arg("--qa-secs").and_then(|s| s.parse().ok()).unwrap_or(8.0);
+    let mv = args.iter().any(|a| a == "--qa-move");
+    let dir = std::path::PathBuf::from(arg("--qa-dir").unwrap_or_else(|| std::env::temp_dir().join("holo-qa-mirror").to_string_lossy().into_owned()));
+    let _ = std::fs::create_dir_all(dir.join("data"));
+    let _ = std::fs::create_dir_all(dir.join("pctracker").join("control").join("phone"));
+    let _ = std::fs::create_dir_all(&out);
+    sys::paths::set_data_dir(dir.join("data"));
+    sys::paths::set_pctracker_dir(dir.join("pctracker"));
+    let (w, h) = (1536, 864);
+    let (host, sc, hub) = match crate::ui::qa::setup("home", w, h, args) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("qa failed: {e}");
+            return 1;
+        }
+    };
+    let hwnd = host.hwnd;
+    let mut a = App::new_qa(host, sc, hub);
+    a.float.real = true;
+    a.float.qa_agent = true;
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    a.float.mon = Mon { rect: RECT { left: r.left, top: r.top, right: r.left + w, bottom: r.top + h }, dpi: 1.0 };
+    a.float.qa_now = None;
+    app::qa_install(a);
+    app::qa_with(|a| a.float_open(Some(Mode::Mirror), None, false));
+    let fw = app::qa_with(|a| a.float.hwnd);
+    let mut cap = app::qa_with(|a| crate::ui::capture::WinCap::new(&a.sc.g, fw).ok());
+    let t0 = std::time::Instant::now();
+    let mut last_state = String::new();
+    let mut next_shot = 0.0;
+    let mut moved = false;
+    while t0.elapsed().as_secs_f64() < secs {
+        frame();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let stv = app::qa_with(|a| format!("{:?} webview={}", a.float.mstate, a.float.mirror.as_ref().map(|m| unsafe { IsWindowVisible(m.hwnd()).as_bool() }).unwrap_or(false)));
+        if stv != last_state {
+            println!("{ms:>6.0} ms  {stv}");
+            last_state = stv;
+        }
+        if ms >= next_shot || ms < 400.0 {
+            if ms >= next_shot {
+                next_shot += 250.0;
+            }
+            if let Some(c) = cap.as_mut() {
+                if let Some((cw, ch, px)) = app::qa_with(|a| c.next(&a.sc.g)) {
+                    let _ = crate::ui::capture::save_png(&format!("{out}/m-{:05}.png", ms as u32), cw, ch, &px);
+                }
+            }
+        }
+        if mv && !moved && ms > 4000.0 {
+            moved = true;
+            let g = ctl(FT::Grip).unwrap_or(p(140.0, 25.0));
+            fmsg(WM_LBUTTONDOWN, 1, g);
+            let n = 120;
+            for i in 1..=n {
+                let t = i as f32 / n as f32 * std::f32::consts::TAU;
+                let q = p(g.x + 160.0 * t.sin(), g.y + 90.0 * (1.0 - t.cos()));
+                fmsg(WM_MOUSEMOVE, 1, q);
+                frame();
+                if i % 30 == 0 {
+                    let mut wr = RECT::default();
+                    unsafe {
+                        let _ = GetWindowRect(fw, &mut wr);
+                    }
+                    println!("move {i}: window at ({}, {}) {}x{}", wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top);
+                }
+                if let Some(c) = cap.as_mut() {
+                    if let Some((cw, ch, px)) = app::qa_with(|a| c.next(&a.sc.g)) {
+                        let _ = crate::ui::capture::save_png(&format!("{out}/mv-{i:03}.png"), cw, ch, &px);
+                    }
+                }
+            }
+            fmsg(WM_LBUTTONUP, 0, g);
+            settle(1500);
+        }
+    }
+    if args.iter().any(|a| a == "--qa-putback") {
+        // put back: the phone folds into its island, every frame captured (pb-NNN), then the window is hidden
+        let _ = click(FT::Back);
+        let t1 = std::time::Instant::now();
+        let mut i = 0;
+        while t1.elapsed().as_millis() < 600 {
+            frame();
+            i += 1;
+            if let Some(c) = cap.as_mut() {
+                if let Some((cw, ch, px)) = app::qa_with(|a| c.next(&a.sc.g)) {
+                    let _ = crate::ui::capture::save_png(&format!("{out}/pb-{i:03}-{:03}ms.png", t1.elapsed().as_millis()), cw, ch, &px);
+                }
+            }
+        }
+        println!("put back: window {:?} visible after 600 ms: {}", fw, unsafe { IsWindowVisible(fw).as_bool() });
+    }
+    drop(cap);
+    let log = app::qa_with(|a| std::mem::take(&mut a.log));
+    for l in log {
+        println!("effect: {l}");
+    }
+    let lw = app::qa_with(|a| a.float.lhwnd);
+    let a = app::qa_uninstall();
+    unsafe {
+        if !lw.is_invalid() {
+            let _ = DestroyWindow(lw);
+        }
+        if !fw.is_invalid() {
+            let _ = DestroyWindow(fw);
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+    drop(a);
+    0
 }

@@ -71,6 +71,8 @@ pub struct Scene {
     pub y: f32,
     pub ty: f32,
     pub jump: Option<char>,
+    /// Round 3: the tile that is lifting toward the viewer after a launch (row, cell)
+    pub launched: Option<(usize, usize)>,
     pub tilt: Tilt,
     pub hold: bool,
     pub hover: Option<Target>,
@@ -263,7 +265,7 @@ impl Scene {
         let mut sc = Scene {
             g, m, lay, media, bx: 0.0, by: 0.0, root, bloom, stage, world, enter, rig, face, face_bg, island, isl_ring, isl_w: 150.0, gloss, glow2, rail, console, menu_v, tip_v,
             rows: Vec::new(), heads: Vec::new(), flow, pin_hover, lib_hover, pin_focus, lib_focus, hit_brush,
-            y: 0.0, ty: 0.0, jump: None, tilt: Tilt { x: REST.0, y: REST.1, tx: REST.0, ty: REST.1, ..Default::default() }, hold: false,
+            y: 0.0, ty: 0.0, jump: None, launched: None, tilt: Tilt { x: REST.0, y: REST.1, tx: REST.0, ty: REST.1, ..Default::default() }, hold: false,
             hover: None, focus: None, focus_visible: false, menu: None, menu_kbd: false, caret: true, face_hits: Vec::new(), stack_max: 0.0,
             console_hits: Vec::new(), rail_on: None, rail_top: true, icons, missing: Vec::new(), phone_icons: HashMap::new(), wallpaper: None,
             reduce_motion: false, atlas: None, drag: None, slides: HashMap::new(),
@@ -947,6 +949,42 @@ impl Scene {
                 a.SetDuration(ts(180)).unwrap();
                 v.StartAnimation(&HSTRING::from("Opacity"), &a).unwrap();
             }
+        }
+    }
+    /// Launch feedback (round 3): the tile lifts toward the viewer (z +60, x1.12) and lights up, 180 ms, while Start
+    /// waits to collapse. False with reduced motion (Start just fades).
+    pub fn launch_pulse(&mut self, t: &Target) -> bool {
+        if self.reduce_motion {
+            return false;
+        }
+        let Target::Tile(r, c) = t else { return false };
+        let Some(cv) = self.rows.get(*r).and_then(|rv| rv.cells.get(*c)) else { return false };
+        let ms = super::app::LAUNCH_MS as u64;
+        let s = self.g.comp.CreateVector3KeyFrameAnimation().unwrap();
+        s.InsertKeyFrameWithEasingFunction(1.0, v3(1.12, 1.12, 1.0), &self.g.easing).unwrap();
+        s.SetDuration(ts(ms)).unwrap();
+        let _ = cv.vis.StartAnimation(&HSTRING::from("Scale"), &s);
+        let o = self.g.comp.CreateVector3KeyFrameAnimation().unwrap();
+        o.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, 0.0, 60.0), &self.g.easing).unwrap();
+        o.SetDuration(ts(ms)).unwrap();
+        let _ = cv.vis.StartAnimation(&HSTRING::from("Offset"), &o);
+        let g = self.g.comp.CreateScalarKeyFrameAnimation().unwrap();
+        g.InsertKeyFrameWithEasingFunction(1.0, 1.0, &self.g.easing).unwrap();
+        g.SetDuration(ts(ms / 2)).unwrap();
+        let _ = cv.hover.StartAnimation(&HSTRING::from("Opacity"), &g);
+        self.launched = Some((*r, *c));
+        true
+    }
+    /// Put the launched tile back (Start is hidden or reopened).
+    pub fn launch_reset(&mut self) {
+        let Some((r, c)) = self.launched.take() else { return };
+        if let Some(cv) = self.rows.get(r).and_then(|rv| rv.cells.get(c)) {
+            let _ = cv.vis.StopAnimation(&HSTRING::from("Scale"));
+            let _ = cv.vis.StopAnimation(&HSTRING::from("Offset"));
+            let _ = cv.hover.StopAnimation(&HSTRING::from("Opacity"));
+            let _ = cv.vis.SetScale(v3(1.0, 1.0, 1.0));
+            let _ = cv.vis.SetOffset(v3(0.0, 0.0, 0.0));
+            let _ = cv.hover.SetOpacity(0.0);
         }
     }
     /// Press feedback on a tile (scale 0.97).

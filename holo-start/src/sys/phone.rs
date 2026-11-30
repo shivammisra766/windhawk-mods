@@ -360,11 +360,13 @@ pub fn parse_panel_ticket(text: &str, nonce: &str, now: i64) -> Option<PanelTick
     Some(PanelTicket { port, ticket: ticket.into(), exp_ms })
 }
 
-/// `http://127.0.0.1:<port>/open?t=<ticket>[&view=mirror][&pkg=..]` (contract 4). An invalid pkg is left out.
+/// `http://127.0.0.1:<port>/open?t=<ticket>[&view=mirror&bare=1][&pkg=..]` (contract 4). An invalid pkg is left out.
+/// `bare=1` (Holo's floating phone): the agent page shows the phone's screen only, never its hub or its own chrome,
+/// and reports the stream state through the WebView2 message channel (agents that do not know it ignore it).
 pub fn panel_url(t: &PanelTicket, view: PanelView, pkg: Option<&str>) -> String {
     let mut u = format!("http://127.0.0.1:{}/open?t={}", t.port, t.ticket);
     if view == PanelView::Mirror {
-        u.push_str("&view=mirror");
+        u.push_str("&view=mirror&bare=1");
     }
     if let Some(p) = pkg.filter(|p| valid_pkg(p)) {
         u.push_str("&pkg=");
@@ -582,7 +584,7 @@ impl PhoneHub {
 
     /// Contract 3/4 handshake for the mirror/hub page: writes panel_open {view, pkg} with our own nonce, waits (on a
     /// worker thread, up to PANEL_TIMEOUT) for status\phone_panel.json echoing it, deletes it, and calls `done` with
-    /// the URL to load (`http://127.0.0.1:<port>/open?t=<ticket>[&view=mirror][&pkg=..]`, pass it to
+    /// the URL to load (`http://127.0.0.1:<port>/open?t=<ticket>[&view=mirror&bare=1][&pkg=..]`, pass it to
     /// mirror::Mirror::navigate) or Err(message). `done` runs on the worker thread: post the result to the UI.
     pub fn request_panel(&self, view: PanelView, pkg: Option<String>, done: Box<dyn FnOnce(Result<String, String>) + Send>) {
         let root = self.sh.root.clone();

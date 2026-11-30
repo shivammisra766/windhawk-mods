@@ -49,7 +49,13 @@ pub struct App {
     pub open: bool,
     pub msg_toggle: u32,
     last_frame: Instant,
-    anim_t0: Option<Instant>,
+    /// Round 3: Start's bloom on the entrance timeline (0 = collapsed into the island, ENTRANCE = open). Opening and
+    /// closing move along the same timeline, so a reopen mid-close (or a close mid-open) reverses smoothly.
+    anim: Option<Bloom>,
+    /// Start is collapsing: logically closed, its window still up until the bloom is back in the island
+    pub(super) closing: bool,
+    /// a launched tile is lifting: the collapse waits this long (ms)
+    launch_hold: Option<f32>,
     pub(super) pressed: Option<Target>,
     /// Polish (R2-6b): where a tile was pressed (bloom px); moving 6 px from it lifts the tile for a drag.
     press_at: Option<(f32, f32)>,
@@ -182,7 +188,7 @@ pub fn main() {
     let anim = std::thread::Builder::new().name("holo-frames".into()).spawn(frame_thread).ok().map(|j| j.thread().clone());
     APP.with(|a| {
         *a.borrow_mut() = Some(App {
-            host, sc, hub, open: false, msg_toggle, last_frame: Instant::now(), anim_t0: None, pressed: None, press_at: None, qa_mods: 0, tips: Default::default(), tracking: false, scale: s, anim_thread: anim, handoff: None, qa: false, log: Vec::new(), float: super::float::Float::new(false),
+            host, sc, hub, open: false, msg_toggle, last_frame: Instant::now(), anim: None, closing: false, launch_hold: None, pressed: None, press_at: None, qa_mods: 0, tips: Default::default(), tracking: false, scale: s, anim_thread: anim, handoff: None, qa: false, log: Vec::new(), float: super::float::Float::new(false),
         })
     });
     APP.with(|a| if let Some(app) = a.borrow_mut().as_mut() { app.load_icons() });
@@ -260,6 +266,41 @@ fn frame_thread() {
 
 // ---------------------------------------------------------------- window procedure
 
+/// The bloom's entrance timeline (ms at pointer speed, scene::entrance_at).
+pub const ENTRANCE: f32 = 320.0;
+/// Keyboard opens run the same entrance faster (user, round 3: about 240 ms).
+pub const OPEN_KEYS_MS: f32 = 240.0;
+/// Close = the entrance backwards, about 180 ms.
+pub const CLOSE_MS: f32 = 180.0;
+/// The launched tile's lift before Start collapses.
+pub const LAUNCH_MS: f32 = 180.0;
+
+/// Where the bloom is on its timeline and where it is going.
+#[derive(Clone, Copy, Debug)]
+pub struct Bloom { pub p: f32, pub opening: bool, pub speed: f32, pub delay: f32 }
+impl Bloom {
+    pub fn open(pointer: bool) -> Bloom { Bloom { p: 0.0, opening: true, speed: if pointer { 1.0 } else { ENTRANCE / OPEN_KEYS_MS }, delay: 0.0 } }
+    pub fn close(from: f32, reduce: bool) -> Bloom {
+        // reduced motion: the entrance is a 140 ms fade; the close runs its last part only
+        let p = if reduce { from.min(140.0) } else { from };
+        Bloom { p, opening: false, speed: ENTRANCE / CLOSE_MS, delay: 0.0 }
+    }
+    /// Advance by dt ms; true when it has arrived.
+    pub fn step(&mut self, dt: f32) -> bool {
+        if self.delay > 0.0 {
+            self.delay -= dt;
+            return false;
+        }
+        if self.opening {
+            self.p = (self.p + dt * self.speed).min(ENTRANCE);
+            self.p >= ENTRANCE
+        } else {
+            self.p = (self.p - dt * self.speed).max(0.0);
+            self.p <= 0.0
+        }
+    }
+}
+
 pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // panics stop at the message boundary (D11): log and keep the resident process alive
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -304,7 +345,7 @@ impl App {
     /// A QA app around an existing off-screen host and scene.
     pub fn new_qa(host: Host, sc: Scene, hub: PhoneHub) -> App {
         App {
-            host, sc, hub, open: false, msg_toggle: 0, last_frame: Instant::now(), anim_t0: None, pressed: None, press_at: None, qa_mods: 0, tips: Default::default(), tracking: false, scale: 1.0,
+            host, sc, hub, open: false, msg_toggle: 0, last_frame: Instant::now(), anim: None, closing: false, launch_hold: None, pressed: None, press_at: None, qa_mods: 0, tips: Default::default(), tracking: false, scale: 1.0,
             anim_thread: None, handoff: None, qa: true, log: Vec::new(), float: super::float::Float::new(true),
         }
     }
@@ -312,6 +353,36 @@ impl App {
     /// QA: a message the off-screen window received for real (UIA's WM_GETOBJECT / WM_A11Y).
     pub fn qa_dispatch(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> { self.on_message(hwnd, msg, wp, lp) }
     pub fn qa_open(&mut self, pointer: bool) { self.show(pointer); }
+    /// QA: run the bloom for `ms` of frames at 60 Hz (open / close / launch timelines).
+    pub fn qa_frames(&mut self, ms: f32) {
+        let mut t = 0.0;
+        while t < ms {
+            let dt = (ms - t).min(1000.0 / 60.0);
+            self.bloom_step(dt);
+            t += dt;
+        }
+    }
+    pub fn qa_hide(&mut self) { self.hide(); }
+    pub fn qa_closing(&self) -> bool { self.closing }
+
+    /// One frame of the bloom (open or close). True while it still moves.
+    fn bloom_step(&mut self, dt: f32) -> bool {
+        let Some(mut b) = self.anim else { return false };
+        let done = b.step(dt);
+        self.anim = Some(b);
+        let at = if b.delay > 0.0 && !b.opening { ENTRANCE.min(b.p) } else { b.p };
+        self.sc.entrance_at(at);
+        if done {
+            self.anim = None;
+            if b.opening {
+                self.sc.entrance_clear();
+            } else {
+                self.finish_hide();
+            }
+            return false;
+        }
+        true
+    }
 
     pub(super) fn kick(&mut self) {
         if !ANIM_ON.swap(true, Ordering::SeqCst) {
@@ -350,15 +421,11 @@ impl App {
                 let dt = now.duration_since(self.last_frame).as_secs_f32() * 1000.0;
                 self.last_frame = now;
                 let mut moving = self.sc.step(dt);
-                if let Some(t0) = self.anim_t0 {
-                    if self.sc.entrance_at(t0.elapsed().as_secs_f32() * 1000.0) {
-                        self.anim_t0 = None;
-                    } else {
-                        moving = true;
-                    }
+                if self.bloom_step(dt) {
+                    moving = true;
                 }
                 let fl = self.float_frame();
-                if (!moving || !self.open) && !fl {
+                if (!moving || !(self.open || self.closing)) && !fl {
                     ANIM_ON.store(false, Ordering::SeqCst);
                 }
                 Some(LRESULT(0))
@@ -370,7 +437,7 @@ impl App {
                         self.sc.icons.insert(k, b);
                     }
                     self.sc.build_flow();
-                    if self.anim_t0.is_none() {
+                    if self.anim.is_none() {
                         self.sc.entrance_clear();
                     }
                     let f = self.sc.focus.clone();
@@ -630,6 +697,24 @@ impl App {
         if self.open {
             return;
         }
+        if self.closing {
+            // reopened while collapsing: the same bloom turns around from where it is
+            self.closing = false;
+            self.open = true;
+            self.launch_hold = None;
+            self.sc.launch_reset();
+            let p = self.anim.as_ref().map(|a| a.p).unwrap_or(0.0);
+            let mut b = Bloom::open(pointer);
+            b.p = p;
+            self.anim = Some(b);
+            if !self.effect(format!("reopen pointer={pointer}")) {
+                unsafe {
+                    force_foreground(self.host.hwnd);
+                }
+            }
+            self.kick();
+            return;
+        }
         let mut cur = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cur);
@@ -667,13 +752,9 @@ impl App {
         let first = self.sc.first_tile();
         self.sc.set_hover(None);
         self.sc.set_focus(first, !pointer);
-        if pointer {
-            self.sc.entrance_at(0.0);
-            self.anim_t0 = Some(Instant::now());
-        } else {
-            self.sc.entrance_clear();
-            self.anim_t0 = None;
-        }
+        // Round 3 (user): EVERY open blooms out of the island, the Win key too (faster); reduced motion = a fade
+        self.sc.entrance_at(0.0);
+        self.anim = Some(Bloom::open(pointer));
         if !self.effect(format!("open pointer={pointer}")) {
             unsafe {
                 let _ = ShowWindow(self.host.hwnd, SW_SHOW);
@@ -687,19 +768,24 @@ impl App {
         self.kick();
     }
 
-    pub(super) fn hide(&mut self) {
+    /// Close Start: it collapses back into the island (about 180 ms; a fade with reduced motion), then hides.
+    pub(super) fn hide(&mut self) { self.hide_with(true) }
+
+    /// Close at once (the phone was dragged out, a typing hand-off already made Start invisible).
+    pub(super) fn hide_now(&mut self) { self.hide_with(false) }
+
+    fn hide_with(&mut self, animate: bool) {
         if !self.open {
+            if self.closing && !animate {
+                self.finish_hide();
+            }
             return;
         }
         self.open = false;
         self.tip_reset();
-        self.anim_t0 = None;
         self.handoff = None;
-        ANIM_ON.store(false, Ordering::SeqCst);
-        if !self.effect("close".into()) {
-            unsafe {
-                let _ = ShowWindow(self.host.hwnd, SW_HIDE);
-                let _ = KillTimer(self.host.hwnd, T_CLOCK);
+        unsafe {
+            if !self.qa {
                 let _ = KillTimer(self.host.hwnd, T_CARET);
             }
         }
@@ -710,6 +796,36 @@ impl App {
         }
         while self.sc.drag_step(1000.0) {} // nothing slides while hidden
         self.sc.drag_step(1000.0);
+        let visible = self.sc.root.Opacity().unwrap_or(1.0) > 0.0;
+        if animate && visible {
+            // collapse from wherever the bloom is now (mid-entrance included)
+            let p = self.anim.as_ref().map(|a| a.p).unwrap_or(ENTRANCE);
+            let mut b = Bloom::close(p, self.sc.reduce_motion);
+            if let Some(d) = self.launch_hold.take() {
+                b.delay = d;
+            }
+            self.anim = Some(b);
+            self.closing = true;
+            let _ = self.effect("close (collapse)".into());
+            self.kick();
+            return;
+        }
+        self.finish_hide();
+    }
+
+    /// The bloom is back in the island (or no animation): hide the window, give the bar its pill back, rest.
+    fn finish_hide(&mut self) {
+        self.closing = false;
+        self.anim = None;
+        ANIM_ON.store(false, Ordering::SeqCst);
+        if !self.effect("close".into()) {
+            unsafe {
+                let _ = ShowWindow(self.host.hwnd, SW_HIDE);
+                let _ = KillTimer(self.host.hwnd, T_CLOCK);
+                let _ = KillTimer(self.host.hwnd, T_CARET);
+            }
+        }
+        self.sc.launch_reset();
         self.sc.entrance_clear();
         // stop the ringing loops: nothing animates while hidden (D4)
         let ring = self.sc.m.phone.call.clone();
@@ -832,6 +948,10 @@ impl App {
             Target::Tile(..) => {
                 if let Some(i) = self.sc.app_of(t) {
                     let admin = key_down(VK_CONTROL) && key_down(VK_SHIFT);
+                    // the tile lifts toward the viewer with a glow, then Start collapses (the app starts at once)
+                    if self.sc.launch_pulse(t) {
+                        self.launch_hold = Some(LAUNCH_MS);
+                    }
                     self.launch(i, admin);
                 }
             }

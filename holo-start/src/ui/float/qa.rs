@@ -58,6 +58,7 @@ pub fn shoot(state: &str, out: &str, w: i32, h: i32, args: &[String]) -> Result<
         let _ = a.sc.bloom.SetIsVisible(false);
     } else {
         a.qa_open(false);
+        a.qa_frames(400.0); // round 3: every open blooms; these states start from an open Start
     }
     match state {
         "drag-stretch" | "drag-snapped" | "drag-cancel" => {
