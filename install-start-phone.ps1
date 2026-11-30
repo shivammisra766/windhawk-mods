@@ -14,7 +14,7 @@ try {
   reg export "HKLM\SOFTWARE\Windhawk" "D:\backups\windhawk-2026-11-06\windhawk-hklm-before-start-phone.reg" /y | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "reg export failed ($LASTEXITCODE)" }
   $now = [int][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-  $id = 'local@start-phone'; $ver = '1.0'; $serial = '900200'; $dll = "$($id)_$($ver)_$serial.dll"
+  $id = 'local@start-phone'; $ver = '1.0.1'; $serial = '900201'; $dll = "$($id)_$($ver)_$serial.dll"
   $key = "HKLM:\SOFTWARE\Windhawk\Engine\Mods\$id"
   $spike = "HKLM:\SOFTWARE\Windhawk\Engine\Mods\local@start-phone-spike"
   if ($Remove) {

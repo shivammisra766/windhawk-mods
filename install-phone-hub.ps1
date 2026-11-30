@@ -8,6 +8,14 @@
 # Undo: reg import D:\backups\windhawk-2026-11-06\windhawk-hklm-before-phone-hub.reg, then restart the bar the same way
 # (the previous DLL stays in Engine\Mods\32|64; the loader folder can stay, nothing else reads it).
 $s = $PSScriptRoot
+# The running bar keeps WebView2Loader.dll open: copy only files that differ, so an unchanged loader stays in place.
+function CopyChanged($from, $to) {
+  foreach ($f in Get-ChildItem $from -File) {
+    $t = Join-Path $to $f.Name
+    if ((Test-Path $t) -and (Get-FileHash $t).Hash -eq (Get-FileHash $f.FullName).Hash) { continue }
+    Copy-Item $f.FullName $t -Force
+  }
+}
 $out = "$s\install-phone-hub-result.txt"
 $log = New-Object System.Collections.Generic.List[string]
 try {
@@ -33,14 +41,14 @@ try {
     # The loader sits in an admin-only folder beside the DLL; the mod looks there first (topbar\bar\phonepanel.inc PpFindLoader).
     $ld = "C:\ProgramData\Windhawk\Engine\Mods\$a\local@top-bar-webview2"
     New-Item -ItemType Directory -Force $ld | Out-Null
-    Copy-Item "$s\build\$a\local@top-bar-webview2\*" $ld -Force
+    CopyChanged "$s\build\$a\local@top-bar-webview2" $ld
   }
   # Fallback copy in the bar's data folder (survives a Windhawk clean-up of the mods folder).
   $data = if (Test-Path 'D:\windhawk-data\top-bar') { 'D:\windhawk-data\top-bar' } else { "$env:LOCALAPPDATA\top-bar" }
   foreach ($pair in @(@('x86', '32'), @('x64', '64'))) {
     $fd = "$data\webview2\$($pair[0])"
     New-Item -ItemType Directory -Force $fd | Out-Null
-    Copy-Item "$s\build\$($pair[1])\local@top-bar-webview2\*" $fd -Force
+    CopyChanged "$s\build\$($pair[1])\local@top-bar-webview2" $fd
   }
   Copy-Item "$s\$id.wh.cpp" "C:\ProgramData\Windhawk\ModsSource\$id.wh.cpp" -Force
   $log.Add("copied $dll and the WebView2 loader (both architectures)")

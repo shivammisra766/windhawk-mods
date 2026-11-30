@@ -2,7 +2,7 @@
 // @id              start-phone
 // @name            Start phone panel
 // @description     The phone hub inside Start: status, quick actions, newest phone notifications and the phone's apps, driven by the PCTracker agent
-// @version         1.0
+// @version         1.0.1
 // @author          local
 // @include         StartMenuExperienceHost.exe
 // @architecture    x86-64
