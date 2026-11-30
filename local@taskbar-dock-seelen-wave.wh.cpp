@@ -13,7 +13,7 @@
 // @description:ko-KR macOS처럼 마우스를 올리면 작업 표시줄 아이콘이 애니메이션됩니다
 // @description:pt-BR Anima os ícones da barra de tarefas ao passar o mouse, como no macOS
 // @description:it-IT Anima le icone della barra delle applicazioni al passaggio del mouse, come su macOS
-// @version           1.9.2-seelenwave
+// @version           1.9.8-seelenwave
 // @author            Ph0en1x-dev
 // @github            https://github.com/Ph0en1x-dev
 // @include           explorer.exe
@@ -283,6 +283,9 @@ struct {
 // Global flags
 std::atomic<bool> g_taskbarViewDllLoaded = false;
 std::atomic<bool> g_hooksApplied = false;
+// Set first thing in Wh_ModBeforeUninit: from then on nothing may attach the frame handler again, because Windhawk
+// removes the pointer hooks only after BeforeUninit returns and a handler left attached would outlive the DLL.
+std::atomic<bool> g_unloading = false;
 
 // Animation Loop Globals
 winrt::event_token g_renderingToken;
@@ -401,8 +404,16 @@ double CalculateScale(double distance, double radius, double maxScale) {
 
 static bool g_dockSettled = false;
 
+// Shared motion spec (round 1): springs x'' = k(to - x) - c x', mass 1.
+// QUICK drives the hover wave (grow, follow, shrink).
+static constexpr double kQuickK = 520.0, kQuickC = 43.0;
+static constexpr double kMaxFrameDt = 0.032;     // clamp a stalled frame so nothing jumps
+static constexpr double kSettlePx = 0.25;        // settle when within this many px of the target...
+static constexpr double kSettleVelPx = 3.0;      // ...and slower than this (px/s)
+
 // The frame hook forces redraws, so it only runs while something is moving.
 static void WakeRenderLoop() {
+    if (g_unloading) return;
     g_dockSettled = false;
     if (!g_isRenderingHooked.exchange(true)) {
         g_lastRenderTime = std::chrono::steady_clock::now();
@@ -410,11 +421,15 @@ static void WakeRenderLoop() {
     }
 }
 
-static winrt::weak_ref<FrameworkElement> g_popElement;
-static std::chrono::steady_clock::time_point g_popStart;
-static bool g_popActive = false;
-static int g_popHops = 3;
-static double g_popHeight = 26.0;
+// Launch / activate hops, one per clicked icon, so a second click elsewhere never cuts the first one short.
+struct PopAnim {
+    winrt::weak_ref<FrameworkElement> element;
+    void* key = nullptr;
+    std::chrono::steady_clock::time_point start;
+    int hops = 1;
+    double height = 12.0;
+};
+static std::vector<PopAnim> g_pops;
 
 static FrameworkElement FindNamedDescendant(FrameworkElement const& root, PCWSTR name) {
     if (!root) return nullptr;
@@ -437,6 +452,40 @@ static bool IsAppRunning(FrameworkElement const& button) {
 // Bounce on left click, using the routed event so handled clicks still count.
 static std::vector<std::pair<winrt::weak_ref<FrameworkElement>, void*>> g_popHooked;
 static winrt::Windows::UI::Xaml::Input::PointerEventHandler g_popHandler{nullptr};
+// 1.9.4: the handler is boxed ONCE and the same object goes to AddHandler and RemoveHandler. box_value on a
+// delegate makes a new wrapper per call, so 1.9.3 and older removed nothing: after an unload the handler stayed on
+// every dock icon and the next click on one called into the unloaded DLL (Explorer crash 2026-11-21 14:50, AV in
+// Windows.UI.Xaml.dll reading the delegate vtable of the old DLL).
+static winrt::Windows::Foundation::IInspectable g_popHandlerBoxed{nullptr};
+
+// 1.9.8 (Holo Start, 2026-11-30): Windows' own Start is disabled on this PC; the Start button opens Holo Start
+// (D:\apps\HoloStart) by posting the registered message HoloStart.Toggle to its main window. No-op if it isn't running.
+static bool IsHoloStartButton(FrameworkElement const& el) {
+    try {
+        winrt::Windows::UI::Xaml::DependencyObject cur = el;
+        for (int i = 0; i < 4 && cur; i++) {
+            auto fe = cur.try_as<FrameworkElement>();
+            if (fe) {
+                std::wstring aid(AutomationProperties::GetAutomationId(fe));
+                std::wstring nm(fe.Name());
+                if (_wcsicmp(aid.c_str(), L"StartButton") == 0 || _wcsicmp(nm.c_str(), L"StartButton") == 0) return true;
+            }
+            cur = VisualTreeHelper::GetParent(cur);
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+static void HoloStartToggle() {
+    static UINT msg = RegisterWindowMessageW(L"HoloStart.Toggle");
+    HWND h = FindWindowW(L"HoloStart.Main", nullptr);
+    if (!h || !msg) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid) AllowSetForegroundWindow(pid);
+    PostMessageW(h, msg, 0, 0);
+}
 
 static void OnDockPointerReleased(winrt::Windows::Foundation::IInspectable const& sender,
                                   winrt::Windows::UI::Xaml::Input::PointerRoutedEventArgs const& args) {
@@ -445,12 +494,21 @@ static void OnDockPointerReleased(winrt::Windows::Foundation::IInspectable const
         if (!el) return;
         auto kind = args.GetCurrentPoint(el).Properties().PointerUpdateKind();
         if (kind != winrt::Windows::UI::Input::PointerUpdateKind::LeftButtonReleased) return;
+        if (IsHoloStartButton(el)) HoloStartToggle();
+        void* key = winrt::get_abi(el);
+        // Already in the air: let the current hop finish instead of restarting it from the ground.
+        for (auto const& p : g_pops) {
+            if (p.key == key) return;
+        }
+        if (g_pops.size() >= 8) return;
         bool running = IsAppRunning(el);
-        g_popElement = winrt::make_weak(el);
-        g_popHops = running ? 1 : 3;
-        g_popHeight = running ? 12.0 : 26.0;
-        g_popStart = std::chrono::steady_clock::now();
-        g_popActive = true;
+        PopAnim p;
+        p.element = winrt::make_weak(el);
+        p.key = key;
+        p.hops = running ? 1 : 3;
+        p.height = running ? 12.0 : 26.0;
+        p.start = std::chrono::steady_clock::now();
+        g_pops.push_back(std::move(p));
         WakeRenderLoop();
     } catch (...) {
     }
@@ -458,23 +516,32 @@ static void OnDockPointerReleased(winrt::Windows::Foundation::IInspectable const
 
 static void HookPopClick(FrameworkElement const& el) {
     void* key = winrt::get_abi(el);
+    // Drop entries whose button is gone, so the list doesn't grow as apps come and go.
+    g_popHooked.erase(std::remove_if(g_popHooked.begin(), g_popHooked.end(),
+                                     [](auto const& h) { return !h.first.get(); }),
+                      g_popHooked.end());
     for (auto const& h : g_popHooked) {
-        if (h.second == key && h.first.get()) return;
+        if (h.second == key) return;
     }
-    if (!g_popHandler) g_popHandler = winrt::Windows::UI::Xaml::Input::PointerEventHandler(&OnDockPointerReleased);
-    el.AddHandler(UIElement::PointerReleasedEvent(), winrt::box_value(g_popHandler), true);
+    if (!g_popHandlerBoxed) {
+        g_popHandler = winrt::Windows::UI::Xaml::Input::PointerEventHandler(&OnDockPointerReleased);
+        g_popHandlerBoxed = winrt::box_value(g_popHandler);
+    }
+    el.AddHandler(UIElement::PointerReleasedEvent(), g_popHandlerBoxed, true);
     g_popHooked.emplace_back(winrt::make_weak(el), key);
 }
 
 static void UnhookPopClicks() {
     for (auto const& h : g_popHooked) {
         auto el = h.first.get();
-        if (el && g_popHandler) {
-            try { el.RemoveHandler(UIElement::PointerReleasedEvent(), winrt::box_value(g_popHandler)); } catch (...) {}
+        if (el && g_popHandlerBoxed) {
+            try { el.RemoveHandler(UIElement::PointerReleasedEvent(), g_popHandlerBoxed); } catch (...) {}
         }
     }
     g_popHooked.clear();
+    g_popHandlerBoxed = nullptr;
     g_popHandler = nullptr;
+    g_pops.clear();
 }
 
 // Seelen dock wave: item 50, zoom 80, steps 1 / 0.7 / 0.3 of the range.
@@ -498,8 +565,18 @@ static FrameworkElement FindDescendantByClass(FrameworkElement const& root, PCWS
 static FrameworkElement GetShelf(FrameworkElement const& frame) {
     auto cached = g_shelfRef.get();
     if (cached) return cached;
+    // A miss walks the whole taskbar tree: retry at most once a second, not on every frame.
+    static std::chrono::steady_clock::time_point s_lastMiss{};
+    auto now = std::chrono::steady_clock::now();
+    if (s_lastMiss != std::chrono::steady_clock::time_point{} && now - s_lastMiss < std::chrono::seconds(1)) {
+        return nullptr;
+    }
     auto bg = FindDescendantByClass(frame, L"Taskbar.TaskbarBackground");
-    if (!bg || VisualTreeHelper::GetChildrenCount(bg) == 0) return nullptr;
+    if (!bg || VisualTreeHelper::GetChildrenCount(bg) == 0) {
+        s_lastMiss = now;
+        return nullptr;
+    }
+    s_lastMiss = {};
     auto grid = VisualTreeHelper::GetChild(bg, 0).try_as<FrameworkElement>();
     if (grid) g_shelfRef = winrt::make_weak(grid);
     return grid;
@@ -507,56 +584,342 @@ static FrameworkElement GetShelf(FrameworkElement const& frame) {
 
 static void SetShelfGrowth(FrameworkElement const& shelf, double width, double height) {
     if (!shelf) return;
-    static double s_w = -1.0, s_h = -1.0;
-    if (std::abs(width - s_w) < 0.1 && std::abs(height - s_h) < 0.1) return;
-    s_w = width; s_h = height;
+    // Snap each side to whole device pixels so the shelf edges stay crisp while it grows.
+    static void* s_shelf = nullptr;
+    static double s_scale = 1.0;
+    void* key = winrt::get_abi(shelf);
+    // Re-read the scale for a new shelf and whenever it returns to rest, so a DPI change is picked up.
+    if (key != s_shelf || (width == 0.0 && height == 0.0)) {
+        s_scale = 1.0;
+        try {
+            if (auto root = shelf.XamlRoot()) s_scale = root.RasterizationScale();
+        } catch (...) {
+        }
+        if (!(s_scale > 0.0)) s_scale = 1.0;
+    }
+    double side = std::round(width / 2.0 * s_scale) / s_scale;
+    double top = std::round(height * s_scale) / s_scale;
+    static double s_side = -1.0, s_top = -1.0;
+    if (key == s_shelf && side == s_side && top == s_top) return;
+    s_shelf = key;
+    s_side = side; s_top = top;
     Thickness m{};
-    m.Left = -width / 2.0;
-    m.Top = -height;
-    m.Right = -width / 2.0;
+    m.Left = -side;
+    m.Top = -top;
+    m.Right = -side;
     m.Bottom = 0.0;
     shelf.Margin(m);
 }
 
-void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, double dtSec) {
-    const double spacingFactor = g_settings.spacingFactor;
-    std::vector<double> scales(ctx.icons.size());
-    std::vector<double> extraWidths(ctx.icons.size());
-    double totalExpansion = 0.0;
-    size_t closestIconIndex = (size_t)-1;
-    double minDistance = g_settings.effectRadius + 1.0;
-    auto taskbarFrame = ctx.taskbarFrame.get();
-    if (!taskbarFrame) return;
-    for (size_t i = 0; i < ctx.icons.size(); i++) {
-        auto element = ctx.icons[i].element.get();
-        if (!element) continue;
-        double distance = 0.0;
-        if (g_settings.taskbarLabelsMode) {
-            double iconStart = ctx.icons[i].originalCenterX; 
-            double iconEnd = iconStart + ctx.icons[i].elementWidth; 
-            if (mouseX < iconStart) {
-                distance = iconStart - mouseX; 
-            } else if (mouseX > iconEnd) {
-                distance = mouseX - iconEnd; 
-            } else {
-                distance = 0.0; 
-            }
-        } else {
-            distance = std::abs(mouseX - (ctx.icons[i].originalCenterX + ctx.icons[i].state.waveTranslateX));
+// 1.9.5: writes the taskbar's layout (class, name, x, width, visibility) to %TEMP%\dock-layout.txt once per
+// load, so a gap or a stray element in the dock can be read instead of guessed.
+static void DumpDockLayout(FrameworkElement const& frame) {
+    if (!frame) return;
+    wchar_t path[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, path);
+    if (!n || n > MAX_PATH - 20) return;
+    wcscat_s(path, L"dock-layout.txt");
+    FILE* f = _wfopen(path, L"w, ccs=UTF-8");
+    if (!f) return;
+    int lines = 0;
+    std::function<void(FrameworkElement const&, int)> walk = [&](FrameworkElement const& e, int depth) {
+        if (!e || depth > 14 || lines > 1500) return;
+        double x = 0;
+        try {
+            x = e.TransformToVisual(frame).TransformPoint({0, 0}).X;
+        } catch (...) {
         }
-        scales[i] = 1.0;
-        extraWidths[i] = 0.0;
-        totalExpansion += extraWidths[i];
+        std::wstring name;
+        try {
+            name = std::wstring(winrt::Windows::UI::Xaml::Automation::AutomationProperties::GetName(e));
+        } catch (...) {
+        }
+        fwprintf(f, L"%*s%s #%s '%s' x=%.1f w=%.1f h=%.1f vis=%d op=%.2f\n", depth * 2, L"",
+                 winrt::get_class_name(e).c_str(), e.Name().c_str(), name.substr(0, 60).c_str(), x,
+                 e.ActualWidth(), e.ActualHeight(), e.Visibility() == Visibility::Visible ? 1 : 0,
+                 e.Opacity());
+        lines++;
+        int c = VisualTreeHelper::GetChildrenCount(e);
+        for (int i = 0; i < c; i++) {
+            auto ch = VisualTreeHelper::GetChild(e, i).try_as<FrameworkElement>();
+            if (ch) walk(ch, depth + 1);
+        }
+    };
+    try {
+        walk(frame, 0);
+    } catch (...) {
+    }
+    fclose(f);
+}
 
-        if (distance < minDistance) {
-            minDistance = distance;
-            closestIconIndex = i;
+// 1.9.6: the taskbar can keep a button it no longer shows (a console window handed off to Windows Terminal
+// leaves a "Windows PowerShell" button): it parks the button off-screen at x = -10000 but its layout still
+// keeps the button's slot, which shows as an empty space at the dock's right end. The slot can't be removed
+// (the layout ignores the button's own width), so while a parked button exists the button row gets a negative
+// right margin of exactly the empty space between its last shown button and its end; the dock shrinks to fit.
+static winrt::weak_ref<FrameworkElement> g_parkRow, g_parkFrame;
+static winrt::event_token g_parkToken{};
+static bool g_parkBusy = false, g_parkMarginSet = false, g_parkDump = false;
+static Thickness g_parkOrigMargin{};
+static void DumpDockLayout(FrameworkElement const& frame);
+
+static void FixParkedButtons() {
+    if (g_parkBusy || g_unloading) return;
+    auto row = g_parkRow.get();
+    if (!row) return;
+    g_parkBusy = true;
+    try {
+        if (g_parkDump) {
+            // The layout after the last change, for checking.
+            g_parkDump = false;
+            DumpDockLayout(g_parkFrame.get());
+        }
+        int c = VisualTreeHelper::GetChildrenCount(row);
+        bool parked = false;
+        double lastRight = 0, extX = -1;
+        for (int i = 0; i < c; i++) {
+            auto ch = VisualTreeHelper::GetChild(row, i).try_as<FrameworkElement>();
+            if (!ch) continue;
+            auto cls = winrt::get_class_name(ch);
+            double x = ch.TransformToVisual(row).TransformPoint({0, 0}).X;
+            if (cls == L"Taskbar.TaskbarExtensionElement") {
+                extX = x;
+            } else if (x < -5000.0) {
+                if (cls == L"Taskbar.TaskListButton") parked = true;
+            } else if (ch.Visibility() == Visibility::Visible && ch.ActualWidth() > 0) {
+                lastRight = std::max(lastRight, x + ch.ActualWidth());
+            }
+        }
+        double gap = parked && extX > 0 ? std::round(extX - lastRight) : 0.0;
+        if (gap < 2.0) gap = 0.0;
+        if (gap > 0.0) {
+            Thickness m = g_parkMarginSet ? row.Margin() : (g_parkOrigMargin = row.Margin());
+            double want = g_parkOrigMargin.Right - gap;
+            if (!g_parkMarginSet || std::abs(m.Right - want) > 0.5) {
+                m = g_parkOrigMargin;
+                m.Right = want;
+                row.Margin(m);
+                g_parkMarginSet = true;
+                g_parkDump = true;
+                Wh_Log(L"DockAnimation: parked taskbar button: row margin -%.1f", gap);
+            }
+        } else if (g_parkMarginSet && !parked) {
+            row.Margin(g_parkOrigMargin);
+            g_parkMarginSet = false;
+            g_parkDump = true;
+        }
+    } catch (...) {
+    }
+    g_parkBusy = false;
+}
+
+static void WatchParkedButtons(FrameworkElement const& frame) {
+    if (!frame || g_unloading) return;
+    if (g_parkRow.get()) return;
+    auto row = FindNamedDescendant(frame, L"TaskbarFrameRepeater");
+    if (!row) return;
+    g_parkRow = winrt::make_weak(row);
+    g_parkFrame = winrt::make_weak(frame);
+    g_parkMarginSet = false;
+    g_parkToken = row.LayoutUpdated([](auto const&, auto const&) { FixParkedButtons(); });
+    FixParkedButtons();
+}
+
+static void UnwatchParkedButtons() {
+    if (auto row = g_parkRow.get()) {
+        try {
+            row.LayoutUpdated(g_parkToken);
+            if (g_parkMarginSet) row.Margin(g_parkOrigMargin);
+        } catch (...) {
         }
     }
+    g_parkMarginSet = false;
+    g_parkRow = nullptr;
+    g_parkFrame = nullptr;
+}
 
+// 1.9.7: keep the hidden system tray out of the dock. The tray is hidden by windows-11-taskbar-styler rules
+// (Width 0, MaxWidth 0, Opacity 0, no hit testing on SystemTrayFrame; Opacity 0 and no hit testing on
+// SystemTrayFrameGrid). At logon those rules sometimes do not stick, the invisible tray keeps its width and the
+// dock's shelf extends over it as an empty black block. The dock now asserts the same values itself.
+// Event driven, nothing polls: handlers are registered once per element (Loaded, Unloaded, SizeChanged and a
+// change callback for each hidden property) and a value is only written when it differs. The tray is never set
+// to Visibility=Collapsed (that caused Explorer crash loops).
+static winrt::weak_ref<FrameworkElement> g_trayFrameRef, g_trayGridRef, g_trayRepeaterRef;
+static winrt::event_token g_trayFrameLoadedTok{}, g_trayFrameUnloadedTok{}, g_trayFrameSizeTok{};
+static winrt::event_token g_trayGridLoadedTok{}, g_trayGridSizeTok{}, g_trayRepeaterSizeTok{};
+static int64_t g_trayFrameProps[4]{}, g_trayGridProps[2]{};
+static bool g_trayGridAttached = false;
+static std::atomic<bool> g_trayAttached = false;
+static bool g_trayBusy = false;
+static int g_trayBurst = 0;
+static std::chrono::steady_clock::time_point g_trayBurstStart{};
+
+static void EnforceTray() {
+    if (g_unloading || g_trayBusy) return;
+    // Safety net: if something else keeps undoing the hide, give up for the second instead of fighting it.
+    auto now = std::chrono::steady_clock::now();
+    if (now - g_trayBurstStart > std::chrono::seconds(1)) {
+        g_trayBurstStart = now;
+        g_trayBurst = 0;
+    }
+    if (++g_trayBurst > 60) return;
+    g_trayBusy = true;
+    try {
+        if (auto f = g_trayFrameRef.get()) {
+            if (f.Width() != 0.0) f.Width(0.0);
+            if (f.MaxWidth() != 0.0) f.MaxWidth(0.0);
+            if (f.Opacity() != 0.0) f.Opacity(0.0);
+            if (f.IsHitTestVisible()) f.IsHitTestVisible(false);
+        }
+        if (auto g = g_trayGridRef.get()) {
+            if (g.Opacity() != 0.0) g.Opacity(0.0);
+            if (g.IsHitTestVisible()) g.IsHitTestVisible(false);
+        }
+    } catch (...) {
+    }
+    g_trayBusy = false;
+}
+
+static void TrayAttachGrid(FrameworkElement const& frame) {
+    if (g_trayGridAttached || g_unloading) return;
+    auto grid = FindNamedDescendant(frame, L"SystemTrayFrameGrid");
+    if (!grid) return;
+    g_trayGridRef = winrt::make_weak(grid);
+    g_trayGridLoadedTok = grid.Loaded([](auto const&, auto const&) {
+        g_trayBurst = 0;
+        EnforceTray();
+    });
+    g_trayGridSizeTok = grid.SizeChanged([](auto const&, auto const&) { EnforceTray(); });
+    DependencyProperty gp[2] = {UIElement::OpacityProperty(), UIElement::IsHitTestVisibleProperty()};
+    for (int i = 0; i < 2; i++) {
+        g_trayGridProps[i] = grid.RegisterPropertyChangedCallback(gp[i], [](auto const&, auto const&) { EnforceTray(); });
+    }
+    g_trayGridAttached = true;
+}
+
+static void TrayDetach() {
+    if (auto f = g_trayFrameRef.get()) {
+        try {
+            if (g_trayFrameLoadedTok) f.Loaded(g_trayFrameLoadedTok);
+            if (g_trayFrameUnloadedTok) f.Unloaded(g_trayFrameUnloadedTok);
+            if (g_trayFrameSizeTok) f.SizeChanged(g_trayFrameSizeTok);
+            DependencyProperty fp[4] = {FrameworkElement::WidthProperty(), FrameworkElement::MaxWidthProperty(),
+                                        UIElement::OpacityProperty(), UIElement::IsHitTestVisibleProperty()};
+            for (int i = 0; i < 4; i++) {
+                if (g_trayFrameProps[i]) f.UnregisterPropertyChangedCallback(fp[i], g_trayFrameProps[i]);
+            }
+        } catch (...) {
+        }
+    }
+    if (auto g = g_trayGridRef.get()) {
+        try {
+            if (g_trayGridLoadedTok) g.Loaded(g_trayGridLoadedTok);
+            if (g_trayGridSizeTok) g.SizeChanged(g_trayGridSizeTok);
+            DependencyProperty gp[2] = {UIElement::OpacityProperty(), UIElement::IsHitTestVisibleProperty()};
+            for (int i = 0; i < 2; i++) {
+                if (g_trayGridProps[i]) g.UnregisterPropertyChangedCallback(gp[i], g_trayGridProps[i]);
+            }
+        } catch (...) {
+        }
+    }
+    g_trayFrameLoadedTok = g_trayFrameUnloadedTok = g_trayFrameSizeTok = {};
+    g_trayGridLoadedTok = g_trayGridSizeTok = {};
+    for (auto& t : g_trayFrameProps) t = 0;
+    for (auto& t : g_trayGridProps) t = 0;
+    g_trayFrameRef = nullptr;
+    g_trayGridRef = nullptr;
+    g_trayGridAttached = false;
+    g_trayAttached = false;
+}
+
+// Looks for the tray among the taskbar row's realized children (shallow, no tree walk) and attaches once.
+static void TrayScan(FrameworkElement const& repeater) {
+    if (g_unloading || g_trayAttached.load() || !repeater) return;
+    FrameworkElement tray{nullptr};
+    int c = VisualTreeHelper::GetChildrenCount(repeater);
+    for (int i = 0; i < c && !tray; i++) {
+        auto ch = VisualTreeHelper::GetChild(repeater, i).try_as<FrameworkElement>();
+        if (!ch || winrt::get_class_name(ch) != L"Taskbar.TaskbarExtensionElement") continue;
+        tray = FindDescendantByClass(ch, L"SystemTray.SystemTrayFrame");
+    }
+    if (!tray) return;
+    TrayDetach();
+    g_trayFrameRef = winrt::make_weak(tray);
+    g_trayFrameLoadedTok = tray.Loaded([](auto const& s, auto const&) {
+        g_trayBurst = 0;
+        if (auto f = s.template try_as<FrameworkElement>()) TrayAttachGrid(f);
+        EnforceTray();
+    });
+    g_trayFrameUnloadedTok = tray.Unloaded([](auto const&, auto const&) {
+        // Gone from the tree: let the next layout look for the tray again.
+        g_trayAttached = false;
+    });
+    g_trayFrameSizeTok = tray.SizeChanged([](auto const& s, auto const&) {
+        if (auto f = s.template try_as<FrameworkElement>()) TrayAttachGrid(f);
+        EnforceTray();
+    });
+    DependencyProperty fp[4] = {FrameworkElement::WidthProperty(), FrameworkElement::MaxWidthProperty(),
+                                UIElement::OpacityProperty(), UIElement::IsHitTestVisibleProperty()};
+    for (int i = 0; i < 4; i++) {
+        g_trayFrameProps[i] = tray.RegisterPropertyChangedCallback(fp[i], [](auto const&, auto const&) { EnforceTray(); });
+    }
+    g_trayAttached = true;
+    TrayAttachGrid(tray);
+    g_trayBurst = 0;
+    EnforceTray();
+    Wh_Log(L"DockAnimation: tray hide enforced (w=%.1f)", tray.ActualWidth());
+}
+
+// Called on every taskbar layout pass and pointer move; once the tray is attached this is one atomic read.
+static void TrayEnsure(FrameworkElement const& taskbarFrame) {
+    if (g_unloading || g_trayAttached.load() || !taskbarFrame) return;
+    try {
+        auto repeater = g_trayRepeaterRef.get();
+        if (!repeater) {
+            repeater = FindNamedDescendant(taskbarFrame, L"TaskbarFrameRepeater");
+            if (!repeater) return;
+            g_trayRepeaterRef = winrt::make_weak(repeater);
+            // The row is resized when the tray or a button is realized or changes: look again then.
+            g_trayRepeaterSizeTok = repeater.SizeChanged([](auto const& s, auto const&) {
+                if (auto r = s.template try_as<FrameworkElement>()) {
+                    try {
+                        TrayScan(r);
+                    } catch (...) {
+                    }
+                }
+            });
+        }
+        TrayScan(repeater);
+    } catch (...) {
+    }
+}
+
+static void TrayUnwatch() {
+    try {
+        TrayDetach();
+        if (auto r = g_trayRepeaterRef.get()) {
+            if (g_trayRepeaterSizeTok) r.SizeChanged(g_trayRepeaterSizeTok);
+        }
+    } catch (...) {
+    }
+    g_trayRepeaterSizeTok = {};
+    g_trayRepeaterRef = nullptr;
+}
+
+void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, double dtSec) {
+    const size_t n = ctx.icons.size();
+    std::vector<double> scales(n, 1.0);
+    auto taskbarFrame = ctx.taskbarFrame.get();
+    if (!taskbarFrame) {
+        // Taskbar recreated: nothing to move, so let the frame clock stop.
+        g_dockSettled = true;
+        return;
+    }
+
+    // Where the pointer sits along the row of icons, as a fractional icon index.
     double hoverPos = 0.0;
     {
-        const size_t n = ctx.icons.size();
         auto visual = [&](size_t k) { return ctx.icons[k].originalCenterX + ctx.icons[k].state.waveTranslateX; };
         if (n > 0) {
             if (mouseX <= visual(0)) {
@@ -574,67 +937,51 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, 
             }
         }
     }
-    // Fade the wave out as the pointer moves off either end of the dock.
+    // Fade the wave out as the pointer moves off either end of the dock (smoothstep, no corner).
     double offDock = 0.0;
-    if (!ctx.icons.empty()) {
+    if (n > 0) {
         double first = ctx.icons.front().originalCenterX + ctx.icons.front().state.waveTranslateX;
         double last = ctx.icons.back().originalCenterX + ctx.icons.back().state.waveTranslateX;
         if (mouseX < first) offDock = first - mouseX;
         else if (mouseX > last) offDock = mouseX - last;
     }
-    const double dockFade = std::clamp(1.0 - std::max(0.0, offDock - 40.0) / 40.0, 0.0, 1.0);
-    totalExpansion = 0.0;
-    for (size_t i = 0; i < ctx.icons.size(); i++) {
+    double fadeT = std::clamp((offDock - 40.0) / 40.0, 0.0, 1.0);
+    const double dockFade = 1.0 - fadeT * fadeT * (3.0 - 2.0 * fadeT);
+
+    // Seelen steps 1 / 0.7 / 0.3 / 0 at whole icon distances, joined by a smooth (C1) Hermite curve so the
+    // sizes have no kinks as the pointer crosses an icon centre or edge.
+    static constexpr double kVals[4] = {1.0, 0.7, 0.3, 0.0};
+    static constexpr double kSlopes[4] = {0.0, -0.35, -0.35, 0.0};
+    for (size_t i = 0; i < n; i++) {
         double d = std::abs((double)i - hoverPos);
-        double m = d < 1.0 ? 1.0 - 0.3 * d
-                 : d < 2.0 ? 0.7 - 0.4 * (d - 1.0)
-                 : d < 3.0 ? 0.3 - 0.3 * (d - 2.0)
-                 : 0.0;
-        m *= dockFade;
-        double size = kItemSize + kItemRange * m;
-        scales[i] = size / kItemSize;
-        extraWidths[i] = size - kItemSize;
-        totalExpansion += extraWidths[i];
-    }
-
-    double bounceScaleFactor = 1.0;
-    double bounceTranslateY = 0.0;
-
-    if (g_isBouncing && closestIconIndex != (size_t)-1 &&
-        minDistance < (g_settings.effectRadius / 2.0)) {       
-        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - g_bounceStartTime)
-                            .count();
-        double t = std::fmod(elapsed_ms, BOUNCE_PERIOD_MS) / BOUNCE_PERIOD_MS;
-        double normalizedWave = std::sin(t * 3.14159);
-        bounceScaleFactor = 1.0 + (normalizedWave * BOUNCE_SCALE_AMOUNT);
-        bounceTranslateY = normalizedWave * BOUNCE_TRANSLATE_Y;       
-        if (g_settings.mirrorAnimation) {
-            bounceTranslateY *= -1.0;
+        double m = 0.0;
+        if (d < 3.0) {
+            int k = std::min(2, (int)d);
+            double t = d - k, t2 = t * t, t3 = t2 * t;
+            m = (2 * t3 - 3 * t2 + 1) * kVals[k] + (t3 - 2 * t2 + t) * kSlopes[k] +
+                (-2 * t3 + 3 * t2) * kVals[k + 1] + (t3 - t2) * kSlopes[k + 1];
+            m = std::clamp(m, 0.0, 1.0);
         }
+        m *= dockFade;
+        scales[i] = (kItemSize + kItemRange * m) / kItemSize;
     }
 
-    double alpha = 1.0;
-    if (g_settings.lerpSpeed > 0.0) {
-        alpha = 1.0 - std::exp(-g_settings.lerpSpeed * dtSec);
-    }
-    alpha = std::clamp(alpha, 0.0, 1.0);
-
-
-    const double omega = 26.0;
-    const double frameStep = std::clamp(dtSec, 0.0, 1.0 / 30.0);
+    // QUICK spring per icon, integrated on real elapsed time (clamped), retargeting from the current
+    // size and velocity whenever the target moves.
+    const double frameStep = std::clamp(dtSec, 0.0, kMaxFrameDt);
+    constexpr int kSubSteps = 4;
+    const double h = frameStep / kSubSteps;
     double drawnTotal = 0.0;
     bool settled = true;
-    for (size_t i = 0; i < ctx.icons.size(); i++) {
+    for (size_t i = 0; i < n; i++) {
         auto& st = ctx.icons[i].state;
         double target = 1.0 + (scales[i] - 1.0) * intensity;
         double x = st.waveScale, v = st.waveVel;
-        for (int sub = 0; sub < 2; sub++) {
-            double h = frameStep / 2.0;
-            v += (omega * omega * (target - x) - 2.0 * omega * v) * h;
+        for (int sub = 0; sub < kSubSteps; sub++) {
+            v += (kQuickK * (target - x) - kQuickC * v) * h;
             x += v * h;
         }
-        if (std::abs(target - x) < 0.0005 && std::abs(v) < 0.01) {
+        if (std::abs(target - x) * kItemSize < kSettlePx && std::abs(v) * kItemSize < kSettleVelPx) {
             x = target;
             v = 0.0;
         } else {
@@ -645,23 +992,30 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, 
         drawnTotal += std::max(0.0, x - 1.0) * kItemSize;
     }
 
-    double popY = 0.0;
-    FrameworkElement popTarget{nullptr};
-    if (g_popActive) {
-        const double hopSec = g_popHops > 1 ? 0.36 : 0.26;
-        double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_popStart).count();
-        if (t >= hopSec * g_popHops) {
-            g_popActive = false;
-        } else {
-            popTarget = g_popElement.get();
+    // Hop offsets of the icons that were clicked; finished hops are dropped.
+    struct PopNow { void* key; double y; };
+    PopNow popNow[8];
+    size_t popCount = 0;
+    if (!g_pops.empty()) {
+        auto now = std::chrono::steady_clock::now();
+        for (auto it = g_pops.begin(); it != g_pops.end();) {
+            const double hopSec = it->hops > 1 ? 0.36 : 0.26;
+            double t = std::chrono::duration<double>(now - it->start).count();
+            if (t >= hopSec * it->hops || !it->element.get()) {
+                it = g_pops.erase(it);
+                continue;
+            }
             int hop = (int)(t / hopSec);
             double phase = (t - hop * hopSec) / hopSec;
-            popY = -g_popHeight * std::pow(0.58, hop) * std::sin(phase * 3.14159265);
+            if (popCount < 8) {
+                popNow[popCount++] = {it->key, -it->height * std::pow(0.58, hop) * std::sin(phase * 3.14159265)};
+            }
+            ++it;
         }
     }
 
     double drawnSoFar = 0.0;
-    for (size_t i = 0; i < ctx.icons.size(); i++) {
+    for (size_t i = 0; i < n; i++) {
         auto& st = ctx.icons[i].state;
         double extra = std::max(0.0, st.waveScale - 1.0) * kItemSize;
         st.waveTranslateX = drawnSoFar + extra / 2.0 - drawnTotal / 2.0;
@@ -669,8 +1023,11 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, 
 
         auto element = ctx.icons[i].element.get();
         if (!element) continue;
-        bool isPop = popTarget && winrt::get_abi(popTarget) == winrt::get_abi(element);
-        double wantPopY = isPop ? popY : 0.0;
+        void* key = winrt::get_abi(element);
+        double wantPopY = 0.0;
+        for (size_t p = 0; p < popCount; p++) {
+            if (popNow[p].key == key) { wantPopY = popNow[p].y; break; }
+        }
         if (std::abs(st.waveScale - st.appliedScale) < 0.0005 &&
             std::abs(st.waveTranslateX - st.appliedX) < 0.05 &&
             std::abs(wantPopY - st.appliedPopY) < 0.05) {
@@ -692,17 +1049,10 @@ void ApplyAnimation(double mouseX, DockAnimationContext& ctx, double intensity, 
         st.appliedX = st.waveTranslateX;
         st.appliedPopY = wantPopY;
     }
-    g_dockSettled = settled && !g_popActive;
+    g_dockSettled = settled && g_pops.empty();
 
-    double shelfWidth = 0.0, shelfHeight = 0.0;
-    for (auto const& icon : ctx.icons) {
-        double extra = (icon.state.waveScale - 1.0) * kItemSize;
-        if (extra < 0.0) extra = 0.0;
-        shelfWidth += extra;
-        if (extra > shelfHeight) shelfHeight = extra;
-    }
     try {
-        SetShelfGrowth(GetShelf(taskbarFrame), shelfWidth, 0.0);
+        SetShelfGrowth(GetShelf(taskbarFrame), drawnTotal, 0.0);
     } catch (...) {
     }
 }
@@ -749,6 +1099,11 @@ void OnTaskbarPointerMoved(void* pThis_key, Input::PointerRoutedEventArgs const&
         auto& ctx = it->second;
         auto frame = ctx.taskbarFrame.get();
         if (!frame) return;       
+        // Re-entering while the exit is still shrinking the icons: resume at full intensity so the spring
+        // retargets from the current sizes, instead of restarting the entry ramp from 0 (which dipped further).
+        if (!g_isMouseInside && g_isRenderingHooked && !g_dockSettled && g_animationIntensity.load() <= 0.0) {
+            g_animationIntensity = 1.0;
+        }
         g_isMouseInside = true;
         g_activeContextKey = pThis_key;
         double mouseX = args.GetCurrentPoint(frame).Position().X;
@@ -756,11 +1111,10 @@ void OnTaskbarPointerMoved(void* pThis_key, Input::PointerRoutedEventArgs const&
             g_lastSignificantMoveTime = std::chrono::steady_clock::now();
         }
         g_lastMouseX = mouseX;
-        if (!g_isRenderingHooked.exchange(true)) {
+        if (!g_unloading && !g_isRenderingHooked.exchange(true)) {
             g_lastRenderTime = std::chrono::steady_clock::now();
             g_renderingToken = Media::CompositionTarget::Rendering(OnCompositionTargetRendering);
             g_lastSignificantMoveTime = std::chrono::steady_clock::now();
-            Wh_Log(L"DockAnimation: Started render loop (FocusIn).");
         }
     } catch (winrt::hresult_error const& e) {
         Wh_Log(L"DockAnimation: HRESULT Error in OnTaskbarPointerMoved: %s", e.message().c_str());
@@ -987,6 +1341,7 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
 
     auto taskbarFrame = ctx.taskbarFrame.get();
     if (!taskbarFrame) return;
+    WatchParkedButtons(taskbarFrame);
 
     auto IsTaskListButtonExact = [&](FrameworkElement const& e) -> bool {
         if (!e) return false;
@@ -1181,7 +1536,10 @@ void RefreshIconPositions(DockAnimationContext& ctx) {
     auto host = ctx.iconHost.get();
     if (!host) {
         host = FindSmartHost();
-        if (host) ctx.iconHost = host;
+        if (host) {
+            ctx.iconHost = host;
+            DumpDockLayout(taskbarFrame);
+        }
     }
 
     try {
@@ -1268,7 +1626,6 @@ void InitializeAnimationHooks(void* pThis, FrameworkElement const& taskbarFrame)
         ctx.taskbarFrame = taskbarFrame;
         ctx.isInitialized = false;
         g_contexts[pThis] = std::move(ctx);
-        Wh_Log(L"DockAnimation: Monitor %p registered (hook-based).", pThis);
     }
     catch (winrt::hresult_error const& e) {
         Wh_Log(L"DockAnimation: Failed to initialize context for %p: %s",
@@ -1279,6 +1636,16 @@ void InitializeAnimationHooks(void* pThis, FrameworkElement const& taskbarFrame)
 // Main animation loop (pulse)
 void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const&,
                                   winrt::Windows::Foundation::IInspectable const&) {
+    if (g_unloading) {
+        // Unloading: detach from here (the UI thread) and do nothing else.
+        try {
+            if (g_isRenderingHooked.exchange(false)) {
+                Media::CompositionTarget::Rendering(g_renderingToken);
+            }
+        } catch (...) {
+        }
+        return;
+    }
     try {
         auto now = std::chrono::steady_clock::now();
 
@@ -1294,8 +1661,9 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
             // FocusIn
             currentIntensity = std::min(1.0, currentIntensity + intensityChange);
         } else {
-            // FocusOut
-            currentIntensity = std::max(0.0, currentIntensity - intensityChange);
+            // FocusOut: the target drops to rest at once and the QUICK spring carries the shrink,
+            // so the exit is a single soft motion (and faster than the entry).
+            currentIntensity = 0.0;
         }
 
         g_animationIntensity = currentIntensity;
@@ -1305,7 +1673,6 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
             if (currentIntensity <= 0.0) {
                 Media::CompositionTarget::Rendering(g_renderingToken);
                 g_isRenderingHooked = false;
-                Wh_Log(L"DockAnimation: Stopped render loop (Key=null, Intensity=0).");
             }
             return;
         }
@@ -1315,7 +1682,9 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
 
         auto& ctx = it->second;
 
-        if (!g_isMouseInside && currentIntensity <= 0.0 && !g_popActive) {
+        // Stop only once every icon has settled at rest: stopping on intensity alone snapped icons
+        // that were still shrinking back to full size in one frame.
+        if (!g_isMouseInside && currentIntensity <= 0.0 && g_pops.empty() && g_dockSettled) {
             Media::CompositionTarget::Rendering(g_renderingToken);
             g_isRenderingHooked = false;
 
@@ -1326,8 +1695,6 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
             g_activeContextKey = nullptr;
             g_lastMouseX = -1.0;
             g_isBouncing = false;
-
-            Wh_Log(L"DockAnimation: Stopped render loop (FocusOut complete).");
             return;
         }
 
@@ -1375,7 +1742,15 @@ void OnCompositionTargetRendering(winrt::Windows::Foundation::IInspectable const
             if (ctx.isInitialized) {
                 RefreshIconPositions(ctx);
             }
-            if (ctx.icons.empty()) return;
+            if (ctx.icons.empty()) {
+                // Nothing to animate: don't keep the frame clock (and a tree walk per frame) running.
+                g_dockSettled = true;
+                g_pops.clear();
+                if (g_isRenderingHooked.exchange(false)) {
+                    Media::CompositionTarget::Rendering(g_renderingToken);
+                }
+                return;
+            }
         }
 
         if (g_settings.disableBounce) {
@@ -1420,6 +1795,8 @@ int WINAPI TaskbarFrame_OnPointerMoved_Hook(void* pThis, void* pArgs) {
     auto original = [=]() {
         return TaskbarFrame_OnPointerMoved_Original(pThis, pArgs);
     };
+    if (g_unloading)
+        return original();
     FrameworkElement element = nullptr;
     ((IUnknown*)pThis)->QueryInterface(winrt::guid_of<FrameworkElement>(), winrt::put_abi(element));
     if (!element)
@@ -1431,14 +1808,33 @@ int WINAPI TaskbarFrame_OnPointerMoved_Hook(void* pThis, void* pArgs) {
     ((IUnknown*)pArgs)->QueryInterface(winrt::guid_of<Input::PointerRoutedEventArgs>(), winrt::put_abi(args));
     if (!args)
         return original();
+    TrayEnsure(element);
     // Initialize animation hooks only once
     if (g_contexts.find(pThis) == g_contexts.end()) {
         InitializeAnimationHooks(pThis, element);
-        Wh_Log(L"DockAnimation: Initialized via OnPointerMoved (%s)", className.c_str());
     }
     // Forward event to existing logic
     OnTaskbarPointerMoved(pThis, args);
     return original();
+}
+
+// 1.9.7: runs on every taskbar layout pass, which includes the first one after the tree is (re)created, so the
+// tray is handled without waiting for the pointer. After the original so the tray's realized children exist.
+using TaskbarFrame_MeasureOverride_t =
+    int(WINAPI*)(void* pThis, winrt::Windows::Foundation::Size size, winrt::Windows::Foundation::Size* resultSize);
+TaskbarFrame_MeasureOverride_t TaskbarFrame_MeasureOverride_Original;
+int WINAPI TaskbarFrame_MeasureOverride_Hook(void* pThis, winrt::Windows::Foundation::Size size,
+                                             winrt::Windows::Foundation::Size* resultSize) {
+    int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
+    if (!g_unloading && !g_trayAttached.load()) {
+        try {
+            FrameworkElement element = nullptr;
+            ((IUnknown*)pThis)->QueryInterface(winrt::guid_of<FrameworkElement>(), winrt::put_abi(element));
+            if (element) TrayEnsure(element);
+        } catch (...) {
+        }
+    }
+    return ret;
 }
 
 using TaskbarFrame_OnPointerExited_t = int(WINAPI*)(void* pThis, void* pArgs);
@@ -1448,6 +1844,8 @@ int WINAPI TaskbarFrame_OnPointerExited_Hook(void* pThis, void* pArgs) {
     auto original = [=]() {
         return TaskbarFrame_OnPointerExited_Original(pThis, pArgs);
     };
+    if (g_unloading)
+        return original();
     FrameworkElement element = nullptr;
     ((IUnknown*)pThis)->QueryInterface(winrt::guid_of<FrameworkElement>(), winrt::put_abi(element));
     if (!element)
@@ -1494,7 +1892,6 @@ void LoadSettings() {
 
     g_settings.disableBounce = (bool)Wh_GetIntSetting(L"DisableBounce");
 
-    Wh_Log(L"DockAnimation: Settings loaded.");
 }
 
 HMODULE GetTaskbarViewModuleHandle() {
@@ -1519,6 +1916,14 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
             },
             &TaskbarFrame_OnPointerExited_Original,
             TaskbarFrame_OnPointerExited_Hook,
+        },
+        {
+            {
+                LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarFrame,struct winrt::Windows::UI::Xaml::IFrameworkElementOverrides>::MeasureOverride(struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"
+            },
+            &TaskbarFrame_MeasureOverride_Original,
+            TaskbarFrame_MeasureOverride_Hook,
+            true,  // Optional: without it the tray is still handled on the first pointer move over the taskbar.
         },
     };
     if (!HookSymbols(module, taskbarViewHooks, ARRAYSIZE(taskbarViewHooks))) {
@@ -1590,6 +1995,7 @@ bool RunFromWindowThread(HWND hWnd,
     struct RUN_FROM_WINDOW_THREAD_PARAM {
         RunFromWindowThreadProc_t proc;
         PVOID procParam;
+        bool done;
     };
 
     DWORD dwThreadId = GetWindowThreadProcessId(hWnd, nullptr);
@@ -1611,6 +2017,7 @@ bool RunFromWindowThread(HWND hWnd,
                     RUN_FROM_WINDOW_THREAD_PARAM* param =
                         (RUN_FROM_WINDOW_THREAD_PARAM*)cwp->lParam;
                     param->proc(param->procParam);
+                    param->done = true;
                 }
             }
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -1623,13 +2030,16 @@ bool RunFromWindowThread(HWND hWnd,
     RUN_FROM_WINDOW_THREAD_PARAM param;
     param.proc = proc;
     param.procParam = procParam;
+    param.done = false;
     SendMessage(hWnd, runFromWindowThreadRegisteredMsg, 0, (LPARAM)&param);
 
     UnhookWindowsHookEx(hook);
-    return true;
+    // False when the message never reached the window's thread (e.g. the window was destroyed meanwhile).
+    return param.done;
 }
 
 void Wh_ModBeforeUninit() {
+    g_unloading = true;
     Wh_Log(L"DockAnimation: Wh_ModBeforeUninit (safe cleanup)");
 
     g_activeContextKey = nullptr;
@@ -1637,36 +2047,61 @@ void Wh_ModBeforeUninit() {
     g_isMouseInside = false;
     g_animationIntensity = 0.0;
 
-    try {
-        UnhookPopClicks();
-        if (g_isRenderingHooked.exchange(false)) {
-            Media::CompositionTarget::Rendering(g_renderingToken);
-            Wh_Log(L"DockAnimation: Unhooked CompositionTarget::Rendering.");
+    // Wh_ModBeforeUninit runs on Windhawk's thread: the hop list, the click handlers and the frame handler all
+    // belong to the taskbar UI thread, so they are torn down there.
+    auto teardownOnUiThread = [](PVOID) {
+        try {
+            UnhookPopClicks();
+        } catch (...) {
         }
-    }
-    catch (winrt::hresult_error const& e) {
-        Wh_Log(L"DockAnimation: HRESULT error unhooking rendering: %s",
-               e.message().c_str());
-    }
+        try {
+            UnwatchParkedButtons();
+        } catch (...) {
+        }
+        TrayUnwatch();
+        try {
+            if (g_isRenderingHooked.exchange(false)) {
+                Media::CompositionTarget::Rendering(g_renderingToken);
+            }
+        } catch (...) {
+        }
+        try {
+            for (auto& pair : g_contexts) {
+                auto& ctx = pair.second;
+                ResetAllIconScales(ctx.icons);
+            }
+            g_contexts.clear();
+        } catch (...) {
+        }
+    };
 
     HWND hTaskbar = FindWindow(L"Shell_TrayWnd", NULL);
-    if (hTaskbar) {
-        RunFromWindowThread(
-            hTaskbar,
-            [](PVOID) {
-                try {
-                    for (auto& pair : g_contexts) {
-                        auto& ctx = pair.second;
-                        ResetAllIconScales(ctx.icons);
-                    }
-                    g_contexts.clear();
-                    Wh_Log(L"DockAnimation: UI contexts cleaned up.");
-                }
-                catch (...) {}
-            },
-            nullptr);
+    bool ranOnUi = hTaskbar && RunFromWindowThread(hTaskbar, teardownOnUiThread, nullptr);
+    if (!ranOnUi && hTaskbar) {
+        // The tray window went away under us: try the current one once (taskbar recreated).
+        HWND again = FindWindow(L"Shell_TrayWnd", NULL);
+        if (again) {
+            ranOnUi = RunFromWindowThread(again, teardownOnUiThread, nullptr);
+            if (!ranOnUi) {
+                // A taskbar exists but its thread couldn't be reached: don't touch its XAML from this thread.
+                // g_unloading makes a running frame handler detach itself on its own thread.
+                Wh_Log(L"DockAnimation: teardown could not reach the taskbar thread; skipped");
+            }
+            hTaskbar = again;
+        } else {
+            hTaskbar = nullptr;
+        }
     }
-    else {
+    if (!ranOnUi && !hTaskbar) {
+        // No taskbar window at all: nothing is rendering on it, clean up here as before.
+        try {
+            UnhookPopClicks();
+            TrayUnwatch();
+            if (g_isRenderingHooked.exchange(false)) {
+                Media::CompositionTarget::Rendering(g_renderingToken);
+            }
+        } catch (...) {
+        }
         g_contexts.clear();
     }
     g_taskbarViewDllLoaded = false;
@@ -1674,7 +2109,6 @@ void Wh_ModBeforeUninit() {
 }
 
 void Wh_ModSettingsChanged() {
-    Wh_Log(L"DockAnimation: Settings changed.");
     LoadSettings();
 
     HWND hTaskbar = FindWindow(L"Shell_TrayWnd", NULL);
