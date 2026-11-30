@@ -94,7 +94,7 @@ ULONGLONG g_noteUntil = 0;     // wall ms until which the note line stays
 std::wstring g_notifSig;
 std::string g_appsSig;
 std::atomic<bool> g_resetSigs{false};  // set by Wh_ModSettingsChanged, consumed on the UI thread
-bool g_ringOn = false, g_hotspotOn = false;  // no status for these in island.json: local toggle memory
+bool g_ringOn = false;  // no status for this in island.json: local toggle memory
 
 int ClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -487,15 +487,13 @@ const wchar_t* kPanelXaml = LR"XAML(
   </Grid>
   <Grid Grid.Row="1" Margin="0,0,0,10">
     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/>
     </Grid.ColumnDefinitions>
     <Button x:Name="PhDnd" Grid.Column="0" Content="DND" HorizontalAlignment="Stretch" Margin="0,0,6,0"
             Background="#1F1F1F" Foreground="White" BorderThickness="0" CornerRadius="8" Padding="4,8" FontSize="12"/>
     <Button x:Name="PhRing" Grid.Column="1" Content="Ring" HorizontalAlignment="Stretch" Margin="0,0,6,0"
             Background="#1F1F1F" Foreground="White" BorderThickness="0" CornerRadius="8" Padding="4,8" FontSize="12"/>
-    <Button x:Name="PhHotspot" Grid.Column="2" Content="Hotspot" HorizontalAlignment="Stretch" Margin="0,0,6,0"
-            Background="#1F1F1F" Foreground="White" BorderThickness="0" CornerRadius="8" Padding="4,8" FontSize="12"/>
-    <Button x:Name="PhMirror" Grid.Column="3" Content="Mirror" HorizontalAlignment="Stretch"
+    <Button x:Name="PhMirror" Grid.Column="2" Content="Mirror" HorizontalAlignment="Stretch"
             Background="#1F1F1F" Foreground="White" BorderThickness="0" CornerRadius="8" Padding="4,8" FontSize="12"/>
   </Grid>
   <Border x:Name="PhCall" Grid.Row="2" Visibility="Collapsed" Background="#1F1F1F" CornerRadius="10" Padding="12" Margin="0,0,0,10">
@@ -619,10 +617,6 @@ void WireStatic(Controls::Grid const& panel) {
         g_ringOn = !g_ringOn;
         Fire("ring", std::string("\"on\":") + (g_ringOn ? "true" : "false"), g_ringOn ? L"Ring" : L"Stop ringing");
     });
-    hook(L"PhHotspot", [] {
-        g_hotspotOn = !g_hotspotOn;
-        Fire("hotspot", std::string("\"on\":") + (g_hotspotOn ? "true" : "false"), g_hotspotOn ? L"Hotspot on" : L"Hotspot off");
-    });
     hook(L"PhMirror", [] { Fire("panel_open", "\"view\":\"mirror\",\"show\":true", L"Mirror"); });
     hook(L"PhAnswer", [] { Fire("call_answer", "", L"Answer"); });
     hook(L"PhReject", [] { Fire("call_reject", "", L"Reject"); });
@@ -719,12 +713,11 @@ void Refresh(Controls::Grid const& panel) {
     }
 
     // quick actions: disabled while the phone is not connected
-    for (PCWSTR n : {L"PhDnd", L"PhRing", L"PhHotspot", L"PhMirror"}) {
+    for (PCWSTR n : {L"PhDnd", L"PhRing", L"PhMirror"}) {
         if (auto b = Part<Controls::Button>(panel, n)) b.IsEnabled(live);
     }
     SetButtonOn(Part<Controls::Button>(panel, L"PhDnd"), live && d.dnd);
     SetButtonOn(Part<Controls::Button>(panel, L"PhRing"), live && g_ringOn);
-    SetButtonOn(Part<Controls::Button>(panel, L"PhHotspot"), live && g_hotspotOn);
 
     // call card
     bool inCall = live && !d.callState.empty() && d.callState != L"idle";

@@ -21,7 +21,8 @@ if (-not $DryRun) {
   if (-not $id.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'run elevated' }
 }
 if ($Undo) {
-  $f = Get-ChildItem $bk -Filter 'styler-before-widen-*.reg' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  # The OLDEST backup is the original (pre-widen) layout: a re-run makes newer backups of already-widened values.
+  $f = Get-ChildItem $bk -Filter 'styler-before-widen-*.reg' | Sort-Object LastWriteTime | Select-Object -First 1
   if (-not $f) { throw "no backup styler-before-widen-*.reg in $bk" }
   if ($DryRun) { "would reg import $($f.FullName) and bump SettingsChangeTime"; return }
   reg import $f.FullName | Out-Null
@@ -60,6 +61,16 @@ foreach ($i in 0..2) {
   $n = "controlStyles[23].styles[$i]"; $o = Get-V $n
   if ($o -notmatch '^(Width|MinWidth|MaxWidth)=\d+$') { throw "$n is '$o', expected Width/MinWidth/MaxWidth=<number>" }
   $plan.Add([pscustomobject]@{ Name = $n; Old = $o; New = ($o -replace '=\d+$', "=$target") })
+}
+# The outer host frame (StartDocked.StartSizingFrame) caps Start's width: without raising it the inner 1416 frame is
+# clipped back to ~1100 (live 2026-11-30). Raise it to 1416 + 64 so the phone column fits (screen is 1536 DIP wide).
+$outer = 1480
+$t20 = Get-V 'controlStyles[20].target'
+if ($t20 -notmatch 'StartSizingFrame') { throw "controlStyles[20].target is '$t20', expected StartDocked.StartSizingFrame" }
+foreach ($i in 0,1) {
+  $n = "controlStyles[20].styles[$i]"; $o = Get-V $n
+  if ($o -notmatch '^(Width|MinWidth|MaxWidth)=\d+$') { throw "$n is '$o', expected Width/MaxWidth=<number>" }
+  $plan.Add([pscustomobject]@{ Name = $n; Old = $o; New = ($o -replace '=\d+$', "=$outer") })
 }
 # next free styles index on the MainMenu rule (skip if HorizontalAlignment is already there)
 $n22 = 0; $have = $null
