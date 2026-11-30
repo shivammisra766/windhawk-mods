@@ -1,8 +1,6 @@
 # key	en	hi	zh	ja	ko	de	es	fr	pt	ru	ar	it	tr
 window.title	Top bar												
 Media	Media	मीडिया	媒体	メディア	미디어	Medien	Multimedia	Média	Mídia	Медиа		Media	Medya
-Calendar	Calendar	कैलेंडर	日历	カレンダー	캘린더	Kalender	Calendario	Calendrier	Calendário	Календарь		Calendario	Takvim
-Weather	Weather	मौसम	天气	天気	날씨	Wetter	Tiempo	Météo	Tempo	Погода		Meteo	Hava
 Hardware Monitor	Hardware Monitor	हार्डवेयर मॉनिटर	硬件监视器	ハードウェア モニター	하드웨어 모니터	Hardware-Monitor	Monitor de hardware	Moniteur matériel	Monitor de hardware	Монитор системы		Monitor hardware	Donanım İzleme
 File Tray	File Tray	फ़ाइल ट्रे	文件托盘	ファイル トレイ	파일 트레이	Dateiablage	Bandeja de archivos	Bac à fichiers	Bandeja de arquivos	Файлы		Vassoio file	Dosya Tepsisi
 Bluetooth	Bluetooth	ब्लूटूथ	蓝牙	Bluetooth	블루투스	Bluetooth	Bluetooth	Bluetooth	Bluetooth	Bluetooth		Bluetooth	Bluetooth
@@ -19,7 +17,6 @@ Num Lock	Num Lock	नम लॉक	数字锁定	Num Lock	Num Lock	Num-Taste	Bloq
 On	On	चालू	开	オン	켜짐	Ein	Activado	Activé	Ligado	Вкл		Attivo	Açık
 Off	Off	बंद	关	オフ	꺼짐	Aus	Desactivado	Désactivé	Desligado	Выкл		Disattivo	Kapalı
 Do Not Disturb	Do Not Disturb	परेशान न करें	专注助手	応答不可	방해 금지	Nicht stören	No molestar	Ne pas déranger	Não perturbe	Не беспокоить		Non disturbare	Rahatsız Etme
-Focus	Focus	फ़ोकस	专注	集中	집중	Fokus	Concentración	Concentration	Foco	Фокус		Concentrazione	Odak
 Break	Break	विराम	休息	休憩	휴식	Pause	Descanso	Pause	Pausa	Перерыв		Pausa	Mola
 Unknown	Unknown	अज्ञात	未知	不明	알 수 없음	Unbekannt	Desconocido	Inconnu	Desconhecido	Неизвестно		Sconosciuto	Bilinmiyor
 Loading...	Loading...	लोड हो रहा है...	加载中...	読み込み中...	불러오는 중...	Wird geladen...	Cargando...	Chargement...	Carregando...	Загрузка...		Caricamento...	Yükleniyor...
@@ -52,3 +49,18 @@ xfer.cancelled	Cancelled
 xfer.pausing	Pausing…
 xfer.resuming	Resuming…
 xfer.cancelling	Cancelling…
+phone.title	Phone
+phone.notconnected	Phone not connected
+phone.connected	Connected
+phone.nonew	No new notifications
+phone.unread	unread
+phone.dnd	Do not disturb
+phone.open	Open phone
+phone.answer	Answer
+phone.reject	Reject
+phone.end	End call
+phone.ringing	Incoming call
+phone.active	On a call
+phone.dialing	Calling
+phone.charging	charging
+phone.mirror	Mirroring

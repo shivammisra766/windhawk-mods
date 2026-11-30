@@ -63,11 +63,53 @@
 - mediaExpandBlocklist: ""
   $name: Media - no auto-open for
   $description: Comma separated words. A match in the app name, app id or title keeps the player closed.
-- weatherCity: ""
-  $name: Weather city
-  $description: Leave empty to let wttr.in guess from your address.
-- fahrenheit: true
-  $name: Fahrenheit
-  $description: Off for Celsius and km/h.
+- phonePage: true
+  $name: Phone page
+  $description: A page in the expanded island with the phone's battery, unread count, latest notification and call. Needs the PCTracker agent.
+- phoneIndicator: true
+  $name: Phone indicator
+  $description: Shows a small phone glyph and the unread count next to the clock while the phone has unread notifications. A ringing call always shows.
+- phoneRingExpand: true
+  $name: Open the island on a ringing call
+  $description: Opens the Phone page for a few seconds when a call rings, with Answer and Reject.
+- phoneStaleSeconds: 120
+  $name: Phone data goes stale after (seconds)
+  $description: When the PCTracker agent has not refreshed its status file for this long, the phone page and indicator hide.
+- phonePanel: true
+  $name: Phone panel
+  $description: The phone panel (WebView2) that drops from the island. Needs the PCTracker agent and the WebView2 runtime.
+- phonePanelWidth: 400
+  $name: Phone panel - width (DIP)
+  $description: 280 to 900. Other values mean 400.
+- phonePanelHeight: 860
+  $name: Phone panel - height (DIP)
+  $description: 400 to 1600; the panel is also kept inside the screen. Other values mean 860.
+- phonePanelGap: 6
+  $name: Phone panel - gap under the island (DIP)
+  $description: 0 to 60. Other values mean 6.
+- phonePanelAnimMs: 220
+  $name: Phone panel - drop animation (ms)
+  $description: 0 to 1000. 0 shows and hides it at once. Other values mean 220.
+- phonePanelTicketWaitMs: 4000
+  $name: Phone panel - wait for the agent (ms)
+  $description: 500 to 30000. How long to wait for the agent's answer before showing "Phone panel unavailable". Other values mean 4000.
+- phonePanelGraceSec: 90
+  $name: Phone panel - keep the browser after closing (seconds)
+  $description: 0 to 3600. A closed panel keeps WebView2 suspended this long so reopening is quick, then the browser exits and frees about 300 MB. 0 closes it at once. Other values mean 90.
+- phonePanelCloseOnLeave: true
+  $name: Phone panel - close when the pointer leaves
+  $description: Closes a panel you have not clicked into when the pointer leaves it and the island. A panel you clicked into closes with Esc or a click elsewhere.
+- phonePanelLeaveMs: 900
+  $name: Phone panel - delay before closing on leave (ms)
+  $description: 100 to 10000. Other values mean 900.
+- phonePanelDisableGpu: false
+  $name: Phone panel - disable GPU
+  $description: Saves about 36 MB of memory but draws on the CPU.
+- phonePanelBlockExternal: true
+  $name: Phone panel - block everything but the agent
+  $description: Refuses every request that is not to the agent's 127.0.0.1 address, as well as every navigation.
+- phonePanelLoaderDir: ""
+  $name: Phone panel - WebView2Loader.dll folder
+  $description: Leave empty to use the copy next to the mod DLL (written by install-phone-hub.ps1), then the bar's data folder.
 */
 // ==/WindhawkModSettings==

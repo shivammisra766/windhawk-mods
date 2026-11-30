@@ -1,7 +1,7 @@
 ﻿param([ValidateSet('both','32','64')][string]$Arch = 'both', [switch]$CheckOnly)
 $s = $PSScriptRoot
 # Version and serial live on this line only; the header, the DLL name and the defines take them from here.
-$id = 'local@top-bar'; $ver = '4.13'; $serial = '300053'
+$id = 'local@top-bar'; $ver = '4.19'; $serial = '300059'
 $utf8 = New-Object Text.UTF8Encoding($false)
 # One library list, used for the generated @compilerOptions and for the clang call.
 $libs = @('-lgdi32','-luser32','-lshell32','-ladvapi32','-lole32','-lversion','-lwininet','-liphlpapi','-luuid','-ld2d1','-ldwrite','-lwindowscodecs','-ldwmapi','-lruntimeobject','-loleaut32','-lsetupapi','-lpdh','-lwbemuuid')
@@ -103,6 +103,7 @@ foreach ($a in $archs) {
   $cargs = @('-std=c++23','-O2','-DUNICODE','-D_UNICODE','-DWINVER=0x0A00','-D_WIN32_WINNT=0x0A00','-D_WIN32_IE=0x0A00','-DNTDDI_VERSION=0x0A000008','-D__USE_MINGW_ANSI_STDIO=0','-DWH_MOD',
     ('"-DWH_MOD_ID=L\"' + $id + '\""'), ('"-DWH_MOD_VERSION=L\"' + $ver + '\""'),
     $(if ($CheckOnly) { '' } else { '-shared "' + $lib + '"' }),
+    '-I',('"'+$src+'\third-party\webview2\include"'),
     '-x','c++','-','-include','windhawk_api.h','-target',$a.target)
   if ($CheckOnly) { $cargs += '-fsyntax-only' }
   else { $cargs += @('-Wl,--export-all-symbols', '-o', ('"' + $dll + '"')) + $libs }
@@ -117,5 +118,15 @@ foreach ($a in $archs) {
   if ($p.ExitCode -ne 0) { $failed = $true }
   $e = $errTask.Result; if ($e) { $e.Substring(0, [Math]::Min(6000, $e.Length)) }
   if ($CheckOnly) { 'check only, nothing written' } elseif (Test-Path $dll) { "built: $([math]::Round((Get-Item $dll).Length/1KB)) KB" } else { 'no dll produced' }
+  # The phone panel's WebView2Loader.dll (BSD-3-Clause, notice kept) goes next to the mod DLL: install-phone-hub.ps1 copies
+  # build\<arch>\local@top-bar-webview2 beside the installed DLL. windhawk.exe is 32-bit, so Mods\32 is the one that runs.
+  if (-not $CheckOnly -and (Test-Path $dll)) {
+    $ld = "$outDir\local@top-bar-webview2"
+    New-Item -ItemType Directory -Force $ld | Out-Null
+    $wa = if ($a.dir -eq '32') { 'x86' } else { 'x64' }
+    Copy-Item "$src\third-party\webview2\$wa\WebView2Loader.dll" "$ld\WebView2Loader.dll" -Force
+    Copy-Item "$src\third-party\webview2\LICENSE.txt" "$ld\LICENSE.txt" -Force
+    Copy-Item "$src\third-party\webview2\NOTICE.txt" "$ld\NOTICE.txt" -Force
+  }
 }
 if ($failed) { exit 1 }

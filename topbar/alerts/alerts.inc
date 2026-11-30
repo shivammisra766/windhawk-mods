@@ -212,6 +212,7 @@ public:
     bool Animating(View v) const override { return v == View::Alert && !SpringsSettled(); }
     void OnSettings(const Settings&) override { pctLayout_.Reset(); }  // The font may have changed.
     void OnVisibility(View v, bool shown) override {
+        if (hasCur_ && cur_.kind == AK::Notification) Wh_Log(L"alerts: notification view %s", shown ? L"shown" : L"hidden");
         if (v != View::Alert) return;
         visible_ = shown;
         if (!shown) hovered_ = false;
@@ -305,6 +306,7 @@ private:
 // ---- Queue ----
 
 void AlertsModule::Present() {
+    if (cur_.kind == AK::Notification) Wh_Log(L"alerts: present notification (ms=%d)", cur_.ms);
     hovered_ = false;
     press_.Snap(0);
     if (cur_.remaining <= 0) cur_.remaining = cur_.ms;
@@ -339,6 +341,10 @@ void AlertsModule::Next() {
 }
 
 void AlertsModule::Enqueue(AItem it) {
+    if (it.kind == AK::Notification)   // diagnostics (kinds and counts only)
+        Wh_Log(L"alerts: enqueue notification fs=%d sv=%d hasCur=%d curKind=%d pending=%d vis=%d covered=%d",
+               (int)g_fullscreen, sv_ ? 1 : 0, (int)hasCur_, hasCur_ ? (int)cur_.kind : -1, (int)pending_.size(),
+               (int)visible_, (int)g_covered);
     if (g_fullscreen || !sv_) return;  // The bar is hidden; toasts are back, nothing to show later.
     it.remaining = it.ms;
     switch (it.kind) {
@@ -1196,8 +1202,31 @@ DWORD WINAPI AlBtThread(void*) {
     return 0;
 }
 
+// ShellExperienceHost draws the toasts (and hosts panel-split's hook). It can be blocked on purpose (2026-12-01:
+// notifications in the island only, D:\pct-drive\shell-block): then no hook message ever comes. Checked at most
+// every 10 s (a process snapshot).
+bool AlShellExperienceHostRunning() {
+    static ULONGLONG at = 0;
+    static bool running = true;
+    const ULONGLONG now = GetTickCount64();
+    if (at && now - at < 10000) return running;
+    at = now;
+    running = false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) { running = true; return running; }   // unknown: keep the hook behaviour
+    PROCESSENTRY32W pe{sizeof(pe)};
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (!_wcsicmp(pe.szExeFile, L"ShellExperienceHost.exe")) { running = true; break; }
+    }
+    CloseHandle(snap);
+    return running;
+}
+
+// The hook is usable only while it was seen AND its host process runs.
+bool AlHookActive() { return g_alHookSeen && AlShellExperienceHostRunning(); }
+
 // Notifications: the listener is only read when a toast appears (panel-split posts a message), with a slow
-// safety poll. Without that hook the safety poll runs every 5 s and shows what it finds, as the old mod did.
+// safety poll. Without that hook (or with ShellExperienceHost blocked) a 2 s poll shows what it finds.
 DWORD WINAPI AlNotifThread(void*) {
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -1213,6 +1242,7 @@ DWORD WINAPI AlNotifThread(void*) {
             if (WaitForSingleObject(g_alStop, tries < 2 ? 3000 : 60000) == WAIT_OBJECT_0) return 0;
         }
         g_alListener = listener;
+        Wh_Log(L"alerts: notification listener ready");
         g_services.Post([] { if (g_alMod) g_alMod->OnListenerOk(true); });
         std::set<uint32_t> seen;
         bool first = true;
@@ -1234,15 +1264,22 @@ DWORD WINAPI AlNotifThread(void*) {
                     it.kind = AK::Notification;
                     it.nid = id;
                     it.ms = 7000;  // The toast is gone, so this is the reading time.
-                    auto info = un.AppInfo();
-                    auto disp = info.DisplayInfo();
-                    std::wstring app = disp.DisplayName().c_str();
+                    // App info can throw for an unpackaged app registered by AppUserModelId only (PCTracker.Phone:
+                    // the phone's notifications): that used to drop the whole notification silently (2026-12-01).
+                    std::wstring app, aumid;
+                    winrt::Windows::ApplicationModel::AppDisplayInfo disp{nullptr};
+                    try {
+                        auto info = un.AppInfo();
+                        try { aumid = info.AppUserModelId().c_str(); } catch (...) {}
+                        try { disp = info.DisplayInfo(); app = disp.DisplayName().c_str(); } catch (...) { disp = nullptr; }
+                    } catch (...) {}
+                    if (app.empty() && aumid == L"PCTracker.Phone") app = L"PCTracker Phone";
                     std::wstring lower = app;
                     std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
                     if (lower.find(L"powershell") != std::wstring::npos || lower.find(L"pwsh") != std::wstring::npos ||
                         lower.find(L"cmd.exe") != std::wstring::npos || lower.find(L"conhost.exe") != std::wstring::npos) continue;
-                    it.key = info.AppUserModelId().c_str();
-                    try {
+                    it.key = aumid;
+                    if (disp) try {
                         auto stream = disp.GetLogo({32.0f, 32.0f}).OpenReadAsync().get();
                         const uint32_t size = (uint32_t)stream.Size();
                         if (size > 0 && size < (4u << 20)) {
@@ -1264,15 +1301,20 @@ DWORD WINAPI AlNotifThread(void*) {
                     if (it.sub.size() > 160) { it.sub.resize(160); it.sub += L"..."; }
                     it.hint = app.empty() ? AlT(L"alert.notif.tap", L"Tap to open") : AlFmt(AlT(L"alert.notif.tap.app", L"Tap to open %s"), app.c_str());
                     g_services.Post([it] { if (g_alMod) g_alMod->Enqueue(it); });
-                } catch (...) {}
+                } catch (const winrt::hresult_error& e) {
+                    Wh_Log(L"alerts: a notification could not be read 0x%08X", (unsigned)e.code().value);
+                } catch (...) {
+                    Wh_Log(L"alerts: a notification could not be read");
+                }
             }
             for (auto it = seen.begin(); it != seen.end();) it = current.count(*it) ? std::next(it) : seen.erase(it);
+            if (found) Wh_Log(L"alerts: %u toasts listed, %d new (shown: %d)", list.Size(), found, pop ? 1 : 0);  // counts only
             return found;
         };
         try { poll(false); } catch (...) {}
         HANDLE h[2] = {g_alStop, g_alWake};
         for (;;) {
-            const DWORD w = WaitForMultipleObjects(2, h, FALSE, g_alHookSeen ? 30000 : 5000);
+            const DWORD w = WaitForMultipleObjects(2, h, FALSE, AlHookActive() ? 30000 : 2000);
             if (w == WAIT_OBJECT_0) break;
             try {
                 if (w == WAIT_OBJECT_0 + 1) {
@@ -1282,10 +1324,12 @@ DWORD WINAPI AlNotifThread(void*) {
                         if (poll(true) > 0) break;
                     }
                 } else {
-                    poll(!g_alHookSeen);
+                    poll(!AlHookActive());
                 }
-            } catch (const winrt::hresult_error&) {
+            } catch (const winrt::hresult_error& e) {
                 // E_NOTIMPL and REGDB_E_CLASSNOTREG while the subsystem is not ready: quiet retry.
+                static int logged = 0;
+                if (logged++ < 5) Wh_Log(L"alerts: listener poll failed 0x%08X", (unsigned)e.code().value);
             } catch (...) {}
         }
     } catch (...) {

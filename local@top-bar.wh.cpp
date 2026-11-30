@@ -2,7 +2,7 @@
 // @id              top-bar
 // @name            Top bar
 // @description     Top bar with three bubbles in the Seelen toolbar style, drawn with Direct2D
-// @version         4.13
+// @version         4.19
 // @author          local
 // @include         windhawk.exe
 // @compilerOptions -lgdi32 -luser32 -lshell32 -ladvapi32 -lole32 -lversion -lwininet -liphlpapi -luuid -ld2d1 -ldwrite -lwindowscodecs -ldwmapi -lruntimeobject -loleaut32 -lsetupapi -lpdh -lwbemuuid
@@ -63,12 +63,54 @@
 - mediaExpandBlocklist: ""
   $name: Media - no auto-open for
   $description: Comma separated words. A match in the app name, app id or title keeps the player closed.
-- weatherCity: ""
-  $name: Weather city
-  $description: Leave empty to let wttr.in guess from your address.
-- fahrenheit: true
-  $name: Fahrenheit
-  $description: Off for Celsius and km/h.
+- phonePage: true
+  $name: Phone page
+  $description: A page in the expanded island with the phone's battery, unread count, latest notification and call. Needs the PCTracker agent.
+- phoneIndicator: true
+  $name: Phone indicator
+  $description: Shows a small phone glyph and the unread count next to the clock while the phone has unread notifications. A ringing call always shows.
+- phoneRingExpand: true
+  $name: Open the island on a ringing call
+  $description: Opens the Phone page for a few seconds when a call rings, with Answer and Reject.
+- phoneStaleSeconds: 120
+  $name: Phone data goes stale after (seconds)
+  $description: When the PCTracker agent has not refreshed its status file for this long, the phone page and indicator hide.
+- phonePanel: true
+  $name: Phone panel
+  $description: The phone panel (WebView2) that drops from the island. Needs the PCTracker agent and the WebView2 runtime.
+- phonePanelWidth: 400
+  $name: Phone panel - width (DIP)
+  $description: 280 to 900. Other values mean 400.
+- phonePanelHeight: 860
+  $name: Phone panel - height (DIP)
+  $description: 400 to 1600; the panel is also kept inside the screen. Other values mean 860.
+- phonePanelGap: 6
+  $name: Phone panel - gap under the island (DIP)
+  $description: 0 to 60. Other values mean 6.
+- phonePanelAnimMs: 220
+  $name: Phone panel - drop animation (ms)
+  $description: 0 to 1000. 0 shows and hides it at once. Other values mean 220.
+- phonePanelTicketWaitMs: 4000
+  $name: Phone panel - wait for the agent (ms)
+  $description: 500 to 30000. How long to wait for the agent's answer before showing "Phone panel unavailable". Other values mean 4000.
+- phonePanelGraceSec: 90
+  $name: Phone panel - keep the browser after closing (seconds)
+  $description: 0 to 3600. A closed panel keeps WebView2 suspended this long so reopening is quick, then the browser exits and frees about 300 MB. 0 closes it at once. Other values mean 90.
+- phonePanelCloseOnLeave: true
+  $name: Phone panel - close when the pointer leaves
+  $description: Closes a panel you have not clicked into when the pointer leaves it and the island. A panel you clicked into closes with Esc or a click elsewhere.
+- phonePanelLeaveMs: 900
+  $name: Phone panel - delay before closing on leave (ms)
+  $description: 100 to 10000. Other values mean 900.
+- phonePanelDisableGpu: false
+  $name: Phone panel - disable GPU
+  $description: Saves about 36 MB of memory but draws on the CPU.
+- phonePanelBlockExternal: true
+  $name: Phone panel - block everything but the agent
+  $description: Refuses every request that is not to the agent's 127.0.0.1 address, as well as every navigation.
+- phonePanelLoaderDir: ""
+  $name: Phone panel - WebView2Loader.dll folder
+  $description: Leave empty to use the copy next to the mod DLL (written by install-phone-hub.ps1), then the bar's data folder.
 */
 // ==/WindhawkModSettings==
 #line 1 "core/includes.inc"
@@ -77,6 +119,7 @@
 // events, one timer per minute for the clock, and display frames (vsync) only while something moves.
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <ole2.h>
@@ -132,12 +175,14 @@
 #include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
+#include <WebView2.h>  // Vendored in topbar	hird-party\webview2\include (BSD-3-Clause), for bar\phonepanel.inc
 
 // From iphlpapi. Windhawk includes windows.h first, which rules out winsock2.h,
 // so these two are declared directly.
 extern "C" DWORD WINAPI NotifyIpInterfaceChange(USHORT family, void* callback, void* context,
                                                 BOOLEAN initialNotification, HANDLE* handle);
 extern "C" DWORD WINAPI CancelMibChangeNotify2(HANDLE handle);
+extern "C" BOOLEAN WINAPI SystemFunction036(PVOID buffer, ULONG length);  // RtlGenRandom, advapi32
 
 
 namespace {
@@ -1070,8 +1115,10 @@ struct Settings {
     int monitor = 0;          // 0 primary, -1 follow the pointer (island only), n: the nth monitor
     bool mediaAutoExpand = true;
     std::wstring mediaBlocklist;  // comma separated, lowercased and trimmed by the media module
-    std::wstring weatherCity; // empty: wttr.in guesses from the address
-    bool fahrenheit = true;
+    bool phonePage = true;         // the island's Phone page
+    bool phoneIndicator = true;    // collapsed island: phone glyph and count next to the clock while there is unread
+    bool phoneRingExpand = true;   // open the island on the Phone page when a call rings
+    int phoneStaleSecs = 120;      // island.json older than this: the agent is not running, show nothing
 };
 
 Settings g_settings;
@@ -1095,8 +1142,11 @@ Settings LoadSettings() {
     s.dateAbove = Wh_GetIntSetting(L"dateAbove") != 0;
     s.mediaAutoExpand = Wh_GetIntSetting(L"mediaAutoExpand") != 0;
     if (PCWSTR v = Wh_GetStringSetting(L"mediaExpandBlocklist")) { s.mediaBlocklist = v; Wh_FreeStringSetting(v); }
-    if (PCWSTR v = Wh_GetStringSetting(L"weatherCity")) { s.weatherCity = v; Wh_FreeStringSetting(v); }
-    s.fahrenheit = Wh_GetIntSetting(L"fahrenheit") != 0;
+    s.phonePage = Wh_GetIntSetting(L"phonePage") != 0;
+    s.phoneIndicator = Wh_GetIntSetting(L"phoneIndicator") != 0;
+    s.phoneRingExpand = Wh_GetIntSetting(L"phoneRingExpand") != 0;
+    const int stale = Wh_GetIntSetting(L"phoneStaleSeconds");
+    s.phoneStaleSecs = stale >= 30 && stale <= 3600 ? stale : 120;
     const int scale = Wh_GetIntSetting(L"fontScale");
     s.fontScale = scale >= 50 && scale <= 200 ? scale : 100;
     g_uiLang.clear();
@@ -1113,8 +1163,6 @@ struct LocEntry { const wchar_t* key; const wchar_t* text[kLocLangCount]; };
 const LocEntry kLoc[] = {
     { L"window.title", { L"Top bar", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
     { L"Media", { L"Media", L"मीडिया", L"媒体", L"メディア", L"미디어", L"Medien", L"Multimedia", L"Média", L"Mídia", L"Медиа", L"", L"Media", L"Medya" } },
-    { L"Calendar", { L"Calendar", L"कैलेंडर", L"日历", L"カレンダー", L"캘린더", L"Kalender", L"Calendario", L"Calendrier", L"Calendário", L"Календарь", L"", L"Calendario", L"Takvim" } },
-    { L"Weather", { L"Weather", L"मौसम", L"天气", L"天気", L"날씨", L"Wetter", L"Tiempo", L"Météo", L"Tempo", L"Погода", L"", L"Meteo", L"Hava" } },
     { L"Hardware Monitor", { L"Hardware Monitor", L"हार्डवेयर मॉनिटर", L"硬件监视器", L"ハードウェア モニター", L"하드웨어 모니터", L"Hardware-Monitor", L"Monitor de hardware", L"Moniteur matériel", L"Monitor de hardware", L"Монитор системы", L"", L"Monitor hardware", L"Donanım İzleme" } },
     { L"File Tray", { L"File Tray", L"फ़ाइल ट्रे", L"文件托盘", L"ファイル トレイ", L"파일 트레이", L"Dateiablage", L"Bandeja de archivos", L"Bac à fichiers", L"Bandeja de arquivos", L"Файлы", L"", L"Vassoio file", L"Dosya Tepsisi" } },
     { L"Bluetooth", { L"Bluetooth", L"ब्लूटूथ", L"蓝牙", L"Bluetooth", L"블루투스", L"Bluetooth", L"Bluetooth", L"Bluetooth", L"Bluetooth", L"Bluetooth", L"", L"Bluetooth", L"Bluetooth" } },
@@ -1131,7 +1179,6 @@ const LocEntry kLoc[] = {
     { L"On", { L"On", L"चालू", L"开", L"オン", L"켜짐", L"Ein", L"Activado", L"Activé", L"Ligado", L"Вкл", L"", L"Attivo", L"Açık" } },
     { L"Off", { L"Off", L"बंद", L"关", L"オフ", L"꺼짐", L"Aus", L"Desactivado", L"Désactivé", L"Desligado", L"Выкл", L"", L"Disattivo", L"Kapalı" } },
     { L"Do Not Disturb", { L"Do Not Disturb", L"परेशान न करें", L"专注助手", L"応答不可", L"방해 금지", L"Nicht stören", L"No molestar", L"Ne pas déranger", L"Não perturbe", L"Не беспокоить", L"", L"Non disturbare", L"Rahatsız Etme" } },
-    { L"Focus", { L"Focus", L"फ़ोकस", L"专注", L"集中", L"집중", L"Fokus", L"Concentración", L"Concentration", L"Foco", L"Фокус", L"", L"Concentrazione", L"Odak" } },
     { L"Break", { L"Break", L"विराम", L"休息", L"休憩", L"휴식", L"Pause", L"Descanso", L"Pause", L"Pausa", L"Перерыв", L"", L"Pausa", L"Mola" } },
     { L"Unknown", { L"Unknown", L"अज्ञात", L"未知", L"不明", L"알 수 없음", L"Unbekannt", L"Desconocido", L"Inconnu", L"Desconhecido", L"Неизвестно", L"", L"Sconosciuto", L"Bilinmiyor" } },
     { L"Loading...", { L"Loading...", L"लोड हो रहा है...", L"加载中...", L"読み込み中...", L"불러오는 중...", L"Wird geladen...", L"Cargando...", L"Chargement...", L"Carregando...", L"Загрузка...", L"", L"Caricamento...", L"Yükleniyor..." } },
@@ -1164,6 +1211,21 @@ const LocEntry kLoc[] = {
     { L"xfer.pausing", { L"Pausing…", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
     { L"xfer.resuming", { L"Resuming…", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
     { L"xfer.cancelling", { L"Cancelling…", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.title", { L"Phone", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.notconnected", { L"Phone not connected", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.connected", { L"Connected", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.nonew", { L"No new notifications", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.unread", { L"unread", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.dnd", { L"Do not disturb", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.open", { L"Open phone", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.answer", { L"Answer", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.reject", { L"Reject", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.end", { L"End call", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.ringing", { L"Incoming call", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.active", { L"On a call", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.dialing", { L"Calling", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.charging", { L"charging", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
+    { L"phone.mirror", { L"Mirroring", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"" } },
 };
 
 // Language of the current settings: the chosen one, else the Windows display language, else English.
@@ -1198,6 +1260,31 @@ const wchar_t* Loc(const wchar_t* key) {
     }
     return key;
 }
+
+#line 1 "bar/phonepanel.h"
+// ---- Phone panel (round PH, PH3): the public face of bar\phonepanel.inc ----
+// A separate rounded top-level window that drops from the island and hosts WebView2, showing the page the PCTracker
+// agent serves on 127.0.0.1. Everything here runs on the bar's UI thread. Nothing is created until the first open,
+// and the browser tree is closed again a while after the panel is hidden (settings phonePanelGraceSec).
+// Other bar files call only these functions; they are cheap while the panel was never opened.
+
+enum class PhonePanelState { Idle, Opening, Open, Unavailable };
+
+// view: L"hub" (default, nullptr too) or L"mirror"; pkg: an Android package name for the mirror view, or nullptr.
+// Writes the panel_open request, waits (without blocking) for the agent's ticket, then drops the panel.
+void OpenPhonePanel(const wchar_t* view, const wchar_t* pkg);
+// Closes the panel when it is showing the same view, otherwise opens it. For the island's "Open phone" control.
+void TogglePhonePanel(const wchar_t* view, const wchar_t* pkg);
+void ClosePhonePanel();
+// True from the click until the panel has been hidden again: the island should stay expanded meanwhile.
+bool PhonePanelVisible();
+PhonePanelState PhonePanelStatus();
+// When the last open failed (agent silent, WebView2 or loader missing): set for a few seconds so the island can
+// show a short note. The tick is GetTickCount64 at the failure; the text is plain English.
+ULONGLONG PhonePanelUnavailableTick();
+const wchar_t* PhonePanelUnavailableText();
+// Closes the browser and the windows. UI thread, after the message loop ends and before the DLL can unload.
+void PhonePanelShutdown();
 
 #line 1 "bar/state.inc"
 // ---- State readers ----
@@ -3520,7 +3607,7 @@ bool MediaModule::OnPointer(const PointerEvent& e, View v) {
 MediaModule g_mediaModule;
 
 #line 1 "bar/dash.inc"
-// ---- Dashboards (P6c): shared drawing helpers, page base, idle, calendar, hardware, weather, timer ----
+// ---- Dashboards (P6c): shared drawing helpers, page base, idle, hardware (the phone page is in phone.inc) ----
 // Pages are modules with HasDashboard(). The island owns switching, the dot column and the slide;
 // a page does work only between OnVisibility(Dashboard, true) and (…, false).
 
@@ -3832,75 +3919,6 @@ private:
     DWORD life_ = 0xFFFFFFFFu;
 };
 
-// ---- Calendar (read-only; a click on the clock or the idle page opens the native calendar) ----
-int DaysInMonth(int y, int m) {
-    static const int d[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    const bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    return m == 2 && leap ? 29 : d[m - 1];
-}
-
-class CalendarPage : public PageBase {
-public:
-    const wchar_t* Id() const override { return L"page-calendar"; }
-    int DashboardOrder() const override { return 20; }
-    void Draw(const DrawCtx& c) override {
-        Pg p(c);
-        SYSTEMTIME now;
-        GetLocalTime(&now);
-        wchar_t month[48] = {}, wday[48] = {};
-        GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &now, L"MMMM", month, 48, nullptr);
-        GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &now, L"dddd", wday, 48, nullptr);
-        DWORD first = 0;  // 0 = Monday
-        GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (LPWSTR)&first, 2);
-        first %= 7;
-        SYSTEMTIME f = now;
-        f.wDay = 1;
-        FILETIME ft;
-        SystemTimeToFileTime(&f, &ft);
-        FileTimeToSystemTime(&ft, &f);
-        const int firstMon = (f.wDayOfWeek + 6) % 7;
-        const int startIdx = (firstMon - (int)first + 7) % 7;
-        const int dim = DaysInMonth(now.wYear, now.wMonth);
-        const int rows = (startIdx + dim + 6) / 7;
-
-        // Day tile and month grid share the content frame's top and bottom.
-        const float tl = kPadL, tr = kPadL + 92;
-        p.Fill(tl, kPadT, tr, kContentB, kCardRadius, kTile);
-        p.Text(month, tl + 10, kPadT + 6, tr - 8, kPadT + 22, 12, kAccent, TF_Ellipsis, 700);
-        wchar_t year[8];
-        swprintf_s(year, L"%d", now.wYear);
-        p.Text(year, tl + 10, kPadT + 21, tr - 8, kPadT + 36, 11, kMuted);
-        wchar_t day[8];
-        swprintf_s(day, L"%d", now.wDay);
-        p.Text(day, tl, kPadT + 34, tr, kContentB - 24, 63, kFg, TF_Center, 700);
-        p.Text(wday, tl + 6, kContentB - 24, tr - 6, kContentB - 6, 12, kMuted, TF_Center | TF_Ellipsis, 700);
-
-        const float gx = 134, gy = kPadT, col = 31, headH = 18;  // 7 columns: 134..351.
-        for (int i = 0; i < 7; i++) {
-            const int mon = ((int)first + i) % 7;
-            wchar_t nm[8] = {};
-            std::wstring ch = L"?";
-            if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, 0x31 + mon, nm, 8) && nm[0]) ch.assign(nm, 1);
-            p.Text(ch, gx + i * col, gy, gx + (i + 1) * col, gy + headH, 11, kMuted, TF_Center, 600);
-        }
-        p.Line(gx, gy + headH + 3, gx + 7 * col, gy + headH + 3, 1, kHairline);
-        const float top = gy + headH + 7, rowH = (kContentB - top) / rows;
-        const float rad = std::min(col, rowH) / 2.0f - 1.5f;
-        for (int d = 1; d <= dim; d++) {
-            const int idx = startIdx + d - 1, r = idx / 7, cc = idx % 7;
-            const float cx = gx + cc * col + col / 2, cy = top + r * rowH + rowH / 2;
-            const bool today = d == now.wDay;
-            const int mon = ((int)first + cc) % 7;
-            wchar_t n[4];
-            swprintf_s(n, L"%d", d);
-            if (today) p.Dot(cx, cy, rad, kAccent);
-            D2D1_COLOR_F dc = today ? kInk : kFg;
-            if (!today && mon >= 5) dc.a *= 0.62f;  // weekends recede
-            p.Text(n, cx - col / 2, cy - rowH / 2, cx + col / 2, cy + rowH / 2, 12, dc, TF_Center, today ? 700 : 400);
-        }
-    }
-};
-
 // ---- Hardware ----
 // CPU, RAM and disk are cheap and sampled on the bar thread at 1 Hz. GPU and network come from PDH: the
 // first PDH use blocks for about half a second, so a worker owns it and only runs while the page shows.
@@ -4085,442 +4103,9 @@ private:
     double ramUsed_ = 0, ramTotal_ = 0, diskUsed_ = 0, diskTotal_ = 0;
 };
 
-// ---- Weather ----
-struct WeatherData {
-    bool valid = false;
-    int code = 0, temp = 0, feels = 0, humidity = 0, wind = 0;
-    bool fahrenheit = true;
-    std::wstring desc, area, dir, city;
-    ULONGLONG when = 0;  // WallSeconds of the reading
-};
-
-// Value after "key": up to the closing quote, or to the next separator for numbers.
-bool JsonValue(const std::string& j, const char* key, size_t from, std::string& out, size_t* at = nullptr) {
-    const std::string k = std::string("\"") + key + "\"";
-    size_t p = j.find(k, from);
-    if (p == std::string::npos) return false;
-    p += k.size();
-    while (p < j.size() && (j[p] == ' ' || j[p] == ':')) p++;
-    if (p >= j.size()) return false;
-    out.clear();
-    if (j[p] == '"') {
-        for (p++; p < j.size() && j[p] != '"'; p++) {
-            if (j[p] == '\\' && p + 1 < j.size()) p++;
-            out += j[p];
-        }
-    } else {
-        while (p < j.size() && j[p] != ',' && j[p] != '}' && j[p] != ']' && j[p] != '\r' && j[p] != '\n') out += j[p++];
-    }
-    if (at) *at = p;
-    return true;
-}
-
-std::string PercentEncode(const std::wstring& city) {
-    const std::string u = Utf8(city);
-    bool encoded = false;  // already %XX: pass through
-    for (size_t i = 0; i + 2 < u.size(); i++) {
-        if (u[i] == '%' && isxdigit((unsigned char)u[i + 1]) && isxdigit((unsigned char)u[i + 2])) encoded = true;
-    }
-    if (encoded) return u;
-    std::string out;
-    char buf[4];
-    for (unsigned char ch : u) {
-        if (isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') out += (char)ch;
-        else { snprintf(buf, sizeof(buf), "%%%02X", ch); out += buf; }
-    }
-    return out;
-}
-
-// Runs on a worker. Fills `w` only for a real reading (HTTP 200 and a code or a description).
-bool FetchWeather(const std::wstring& city, bool fahrenheit, WeatherData& w) {
-    const std::wstring url = L"https://wttr.in/" + Wide(PercentEncode(city)) + L"?format=j2";
-    HINTERNET h = InternetOpenW(L"top-bar", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
-    if (!h) return false;
-    DWORD to = 10000;
-    InternetSetOptionW(h, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
-    InternetSetOptionW(h, INTERNET_OPTION_SEND_TIMEOUT, &to, sizeof(to));
-    InternetSetOptionW(h, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
-    HINTERNET u = InternetOpenUrlW(h, url.c_str(), L"Accept: application/json\r\n", (DWORD)-1,
-                                   INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0);
-    bool ok = false;
-    if (u) {
-        DWORD status = 0, len = sizeof(status);
-        if (HttpQueryInfoW(u, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &len, nullptr) && status == 200) {
-            std::string body;
-            char buf[4096];
-            DWORD n = 0;
-            while (body.size() < (256u << 10) && InternetReadFile(u, buf, sizeof(buf), &n) && n) body.append(buf, n);
-            const size_t cc = body.find("\"current_condition\"");
-            std::string v;
-            if (cc != std::string::npos) {
-                WeatherData r;
-                r.fahrenheit = fahrenheit;
-                if (JsonValue(body, fahrenheit ? "temp_F" : "temp_C", cc, v)) r.temp = atoi(v.c_str());
-                if (JsonValue(body, fahrenheit ? "FeelsLikeF" : "FeelsLikeC", cc, v)) r.feels = atoi(v.c_str());
-                if (JsonValue(body, "humidity", cc, v)) r.humidity = atoi(v.c_str());
-                if (JsonValue(body, fahrenheit ? "windspeedMiles" : "windspeedKmph", cc, v)) r.wind = atoi(v.c_str());
-                if (JsonValue(body, "winddir16Point", cc, v)) r.dir = Wide(v);
-                if (JsonValue(body, "weatherCode", cc, v)) r.code = atoi(v.c_str());
-                const size_t wd = body.find("\"weatherDesc\"", cc);
-                if (wd != std::string::npos && JsonValue(body, "value", wd, v)) r.desc = Wide(v);
-                while (!r.desc.empty() && r.desc.back() == L' ') r.desc.pop_back();
-                const size_t na = body.find("\"areaName\"");
-                if (na != std::string::npos && JsonValue(body, "value", na, v)) r.area = Wide(v);
-                if (r.code != 0 || !r.desc.empty()) {
-                    r.valid = true;
-                    r.when = WallSeconds();
-                    w = r;
-                    ok = true;
-                }
-            }
-        }
-        InternetCloseHandle(u);
-    }
-    InternetCloseHandle(h);
-    return ok;
-}
-
-int WeatherKind(int code) {  // 0 sun, 1 partly, 2 cloud, 3 rain, 4 snow, 5 storm, 6 fog
-    switch (code) {
-        case 113: return 0;
-        case 116: return 1;
-        case 119: case 122: return 2;
-        case 143: case 248: case 260: return 6;
-        case 200: case 386: case 389: case 392: case 395: return code >= 392 ? 4 : 5;
-        case 179: case 182: case 185: case 227: case 230: case 323: case 326: case 329: case 332: case 335: case 338:
-        case 350: case 368: case 371: case 374: case 377: return 4;
-        default: return code >= 176 ? 3 : 2;
-    }
-}
-
-const wchar_t* WindArrow(const std::wstring& dir) {  // flow direction, not bearing
-    static const wchar_t* names[] = {L"N", L"NNE", L"NE", L"ENE", L"E", L"ESE", L"SE", L"SSE", L"S", L"SSW", L"SW", L"WSW", L"W", L"WNW", L"NW", L"NNW"};
-    static const wchar_t* arrows[] = {L"\u2193", L"\u2193", L"\u2199", L"\u2190", L"\u2190", L"\u2190", L"\u2196", L"\u2191", L"\u2191", L"\u2191", L"\u2197", L"\u2192", L"\u2192", L"\u2192", L"\u2198", L"\u2193"};
-    for (int i = 0; i < 16; i++) if (dir == names[i]) return arrows[i];
-    return L"";
-}
-
-class WeatherPage;
-struct WeatherJob { std::wstring city; bool f; Services* sv; WeatherPage* self; };
-DWORD WINAPI WeatherThread(void* arg);
-
-class WeatherPage : public PageBase {
-public:
-    const wchar_t* Id() const override { return L"page-weather"; }
-    int DashboardOrder() const override { return 30; }
-    void Start(Services& s) override {
-        PageBase::Start(s);
-        city_ = s.GetSettings().weatherCity;
-        fahrenheit_ = s.GetSettings().fahrenheit;
-    }
-    void OnSettings(const Settings& s) override {
-        if (s.weatherCity == city_ && s.fahrenheit == fahrenheit_) return;
-        city_ = s.weatherCity;
-        fahrenheit_ = s.fahrenheit;
-        fails_ = 0;
-        nextTry_ = 0;
-        data_.valid = false;  // another unit or place: the old reading no longer applies
-        if (shown_ && sv_) Consider();
-    }
-    void Draw(const DrawCtx& c) override {
-        Pg p(c);
-        const bool have = data_.valid;
-        const ULONGLONG age = have ? WallSeconds() - data_.when : 0;
-        const float dim = have && age > 3600 ? 0.55f : 1.0f;
-        std::wstring place = !city_.empty() ? city_ : (have ? data_.area : L"");
-        if (!have) place = fetching_ ? L"Locating..." : (fails_ ? L"Offline" : L"");
-        p.Text(place, kPadL, kPadT, 182, kPadT + 16, 11, kMuted, TF_Ellipsis);
-        wchar_t t[16];
-        if (have) swprintf_s(t, L"%d\u00B0", data_.temp); else wcscpy_s(t, L"--");
-        if (have) WeatherIcon(p, WeatherKind(data_.code), 46, 74, 44, dim);
-        p.Text(t, 78, 42, 182, 106, 42, kFg, 0, 700);  // Centred on the icon's line.
-        if (have) {
-            std::wstring d = data_.desc;
-            if (age > 3600) { wchar_t a[32]; swprintf_s(a, L" (%llu h old)", age / 3600); d += a; }
-            const size_t n = d.size();
-            const float sz = n > 58 ? 9.8f : n > 44 ? 10.5f : n > 32 ? 11.5f : n > 22 ? 12.5f : 13.5f;
-            p.Text(d, kPadL, 114, 182, kContentB, sz, kFg, TF_Wrap, 600);
-        }
-        p.Line(195, kPadT + 8, 195, kContentB - 8, 1, kHairline);
-        wchar_t wind[40] = L"--", feels[16] = L"--", hum[16] = L"--";
-        if (have) {
-            swprintf_s(wind, L"%d %ls %ls", data_.wind, data_.fahrenheit ? L"mph" : L"km/h", WindArrow(data_.dir));
-            swprintf_s(feels, L"%d\u00B0", data_.feels);
-            swprintf_s(hum, L"%d%%", data_.humidity);
-        }
-        const wchar_t* labels[3] = {L"Wind", L"Feels like", L"Humidity"};
-        const wchar_t* values[3] = {wind, feels, hum};
-        // Three tiles on the hardware page's rhythm (42 high, 9 apart), filling the frame's height.
-        const float tl = 208, tr = kContentR, gx = tl + 15;  // gx: the glyphs' centre line.
-        for (int i = 0; i < 3; i++) {
-            const float top = kPadT + i * 51, y = top + 1;  // y: glyph rows, drawn for a 40-high tile, centred in 42.
-            p.Fill(tl, top, tr, top + 42, kCardRadius, kTile, dim);
-            if (i == 0) { p.Line(gx - 7, y + 15, gx + 6, y + 15, 1.4f, kAccent, dim); p.Line(gx - 7, y + 20, gx + 3, y + 20, 1.4f, kAccent, dim); p.Line(gx - 7, y + 25, gx + 7, y + 25, 1.4f, kAccent, dim); }
-            else if (i == 1) { p.Line(gx, y + 12, gx, y + 24, 1.6f, kAccent, dim); p.Dot(gx, y + 27, 3, kAccent, dim); }
-            else { p.Dot(gx, y + 24, 4, kAccent, dim); p.Line(gx, y + 12, gx - 3.5f, y + 21, 1.4f, kAccent, dim); p.Line(gx, y + 12, gx + 3.5f, y + 21, 1.4f, kAccent, dim); }
-            p.Text(labels[i], tl + 30, top + 5, tr - 6, top + 20, 11, kMuted, TF_Ellipsis);
-            p.Text(values[i], tl + 30, top + 19, tr - 6, top + 37, 13.5f, kFg, TF_Ellipsis, 600);
-        }
-    }
-protected:
-    void Shown() override {
-        if (!loaded_) { loaded_ = true; LoadCache(); }
-        Consider();
-    }
-    void Hidden() override { sv_->KillTimer(this); }
-private:
-    static void WeatherIcon(const Pg& p, int kind, float cx, float cy, float size, float a) {
-        const float u = size;
-        auto cloud = [&](float ox, float oy, D2D1_COLOR_F k) {
-            p.Dot(cx + ox - 0.20f * u, cy + oy + 0.06f * u, 0.17f * u, k, a);
-            p.Dot(cx + ox + 0.00f * u, cy + oy - 0.08f * u, 0.22f * u, k, a);
-            p.Dot(cx + ox + 0.21f * u, cy + oy + 0.06f * u, 0.16f * u, k, a);
-            p.Fill(cx + ox - 0.20f * u, cy + oy + 0.0f * u, cx + ox + 0.21f * u, cy + oy + 0.22f * u, 0.1f * u, k, a);
-        };
-        const D2D1_COLOR_F white = Rgb(228, 228, 228);
-        if (kind == 0 || kind == 1) {
-            const float sx = kind == 0 ? 0 : -0.14f * u, sy = kind == 0 ? 0 : -0.14f * u;
-            p.Dot(cx + sx, cy + sy, 0.2f * u, kAmber, a);
-            for (int i = 0; i < 8; i++) {
-                const float an = i * 0.7853982f, c1 = cosf(an), s1 = sinf(an);
-                p.Line(cx + sx + c1 * 0.29f * u, cy + sy + s1 * 0.29f * u, cx + sx + c1 * 0.4f * u, cy + sy + s1 * 0.4f * u, 1.6f, kAmber, a);
-            }
-        }
-        if (kind >= 1) cloud(kind == 1 ? 0.08f * u : 0, kind == 1 ? 0.08f * u : -0.06f * u, white);
-        if (kind == 3) for (int i = -1; i <= 1; i++) p.Line(cx + i * 0.2f * u, cy + 0.24f * u, cx + i * 0.2f * u - 0.06f * u, cy + 0.4f * u, 1.6f, Rgb(90, 170, 255), a);
-        if (kind == 4) for (int i = -1; i <= 1; i++) p.Dot(cx + i * 0.2f * u, cy + 0.33f * u, 0.04f * u, white, a);
-        if (kind == 5) {
-            p.Line(cx + 0.05f * u, cy + 0.2f * u, cx - 0.05f * u, cy + 0.33f * u, 1.8f, kAmber, a);
-            p.Line(cx - 0.05f * u, cy + 0.33f * u, cx + 0.06f * u, cy + 0.33f * u, 1.8f, kAmber, a);
-            p.Line(cx + 0.06f * u, cy + 0.33f * u, cx - 0.03f * u, cy + 0.46f * u, 1.8f, kAmber, a);
-        }
-        if (kind == 6) for (int i = -1; i <= 1; i++) p.Line(cx - 0.3f * u, cy + i * 0.14f * u, cx + 0.3f * u, cy + i * 0.14f * u, 2.0f, white, a);
-    }
-    std::wstring CachePath() { return DataRoot() + L"\\weather.txt"; }
-    void LoadCache() {
-        std::string txt;
-        if (!ReadWholeFile(CachePath(), txt, 65536)) return;
-        WeatherData d;
-        size_t pos = 0;
-        std::wstring city;
-        while (pos < txt.size()) {
-            size_t e = txt.find('\n', pos);
-            if (e == std::string::npos) e = txt.size();
-            std::string line = txt.substr(pos, e - pos);
-            while (!line.empty() && line.back() == '\r') line.pop_back();
-            pos = e + 1;
-            const size_t eq = line.find('=');
-            if (eq == std::string::npos) continue;
-            const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
-            if (k == "when") d.when = strtoull(v.c_str(), nullptr, 10);
-            else if (k == "code") d.code = atoi(v.c_str());
-            else if (k == "temp") d.temp = atoi(v.c_str());
-            else if (k == "feels") d.feels = atoi(v.c_str());
-            else if (k == "humidity") d.humidity = atoi(v.c_str());
-            else if (k == "wind") d.wind = atoi(v.c_str());
-            else if (k == "f") d.fahrenheit = v == "1";
-            else if (k == "desc") d.desc = Wide(v);
-            else if (k == "area") d.area = Wide(v);
-            else if (k == "dir") d.dir = Wide(v);
-            else if (k == "city") city = Wide(v);
-        }
-        d.valid = d.when != 0 && d.fahrenheit == fahrenheit_ && city == city_ && (d.code != 0 || !d.desc.empty());
-        if (d.valid) { data_ = d; lastOk_ = d.when; }
-    }
-    void SaveCache() {
-        char b[64];
-        std::string s = "when=" + std::to_string(data_.when) + "\ncode=" + std::to_string(data_.code) + "\ntemp=" + std::to_string(data_.temp) +
-                        "\nfeels=" + std::to_string(data_.feels) + "\nhumidity=" + std::to_string(data_.humidity) + "\nwind=" + std::to_string(data_.wind) +
-                        "\nf=" + (data_.fahrenheit ? "1" : "0") + "\ndesc=" + Utf8(data_.desc) + "\narea=" + Utf8(data_.area) + "\ndir=" + Utf8(data_.dir) +
-                        "\ncity=" + Utf8(city_) + "\n";
-        (void)b;
-        WriteFileAtomic(CachePath(), s);
-    }
-    // Fetch now if the reading is stale and backoff allows; otherwise a one-shot for the next due time.
-    void Consider() {
-        sv_->KillTimer(this);
-        if (!shown_ || fetching_) return;
-        const ULONGLONG now = GetTickCount64();
-        const ULONGLONG wall = WallSeconds();
-        const bool stale = !data_.valid || wall - lastOk_ >= 900;
-        ULONGLONG due = stale ? 0 : (900 - (wall - lastOk_)) * 1000;
-        if (stale && nextTry_ > now) due = nextTry_ - now;
-        if (due == 0) { Start(); return; }
-        sv_->SetTimer(this, (UINT)std::min<ULONGLONG>(due + 50, 3600000), [this] { sv_->KillTimer(this); Consider(); });
-    }
-    void Start() {
-        fetching_ = true;
-        const std::wstring city = city_;
-        const bool f = fahrenheit_;
-        Services* sv = sv_;
-        WeatherPage* self = this;
-        auto* job = new WeatherJob{city, f, sv, self};
-        HANDLE h = CreateThread(nullptr, 0, WeatherThread, job, 0, nullptr);
-        if (h) CloseHandle(h);
-        else { delete job; fetching_ = false; }
-        sv_->Invalidate();
-    }
-    friend DWORD WINAPI WeatherThread(void*);
-    void Done(bool ok, const WeatherData& w, const std::wstring& city, bool f) {
-        fetching_ = false;
-        if (city != city_ || f != fahrenheit_) { Consider(); return; }  // settings changed meanwhile
-        if (ok) {
-            data_ = w;
-            lastOk_ = w.when;
-            fails_ = 0;
-            nextTry_ = 0;
-            SaveCache();
-        } else {
-            static const ULONGLONG back[] = {60000, 120000, 300000, 900000};
-            nextTry_ = GetTickCount64() + back[std::min(fails_, 3)];
-            fails_++;
-        }
-        sv_->Invalidate();
-        if (shown_) Consider();
-    }
-    std::wstring city_;
-    bool fahrenheit_ = true, loaded_ = false, fetching_ = false;
-    int fails_ = 0;
-    ULONGLONG nextTry_ = 0, lastOk_ = 0;
-    WeatherData data_;
-};
-
-DWORD WINAPI WeatherThread(void* arg) {
-    std::unique_ptr<WeatherJob> j(static_cast<WeatherJob*>(arg));
-    WeatherData w;
-    const bool ok = FetchWeather(j->city, j->f, w);
-    WeatherPage* page = j->self;
-    const std::wstring city = j->city;
-    const bool f = j->f;
-    j->sv->Post([page, ok, w, city, f] { page->Done(ok, w, city, f); });
-    return 0;
-}
-
-// ---- Focus timer: page and collapsed pill ----
-class TimerModule : public PageBase {
-public:
-    const wchar_t* Id() const override { return L"page-timer"; }
-    int DashboardOrder() const override { return 50; }
-    int PillPriority() const override { return active_ || finished_ ? 50 : 0; }
-    TimerModule() { hoverFades_ = true; }
-    Size2 Measure(View v) override { return v == View::Pill ? Size2{180.0f, kNotchH} : Size2{kPageW, kPageH}; }
-    void OnVisibility(View v, bool shown) override {
-        if (v == View::Alert) return;
-        vis_[v == View::Pill ? 0 : 1] = shown;
-        shown_ = vis_[1];
-        hover_ = down_ = 0;
-        ResetHover();
-        Arm();
-    }
-    void Draw(const DrawCtx& c) override {
-        const float rem = Remaining() / 1000.0f;
-        const float frac = total_ > 0 && (active_ || finished_) ? (finished_ ? 1.0f : std::min(rem / total_, 1.0f)) : 0.0f;
-        D2D1_COLOR_F col = finished_ ? kRed : isBreak_ ? Rgb(48, 212, 97) : Rgb(255, 148, 0);
-        wchar_t tm[16];
-        const int secs = (int)ceilf(rem);
-        swprintf_s(tm, L"%d:%02d", secs / 60, secs % 60);
-        if (c.view == View::Pill) {
-            Pg p(c);
-            const float h = (c.rect.bottom - c.rect.top) / c.scale;
-            p.Ring(24, h / 2, 8, 2, kHairline);
-            DrawArcFrac(p, 24, h / 2, 8, frac, 2, col);
-            p.Text(finished_ ? L"Done" : tm, 40, 0, 170, h, 13, kFg, 0, 600);
-            return;
-        }
-        Pg p(c);
-        hits_.clear();
-        // The ring centred in the left column (24..156) and on the page's middle line.
-        const float rx = 90, ry = kPageH / 2;
-        p.Ring(rx, ry, 44, 5, kTileHover);
-        DrawArcFrac(p, rx, ry, 44, frac, 5, col);
-        p.Text(active_ || finished_ ? tm : L"Ready", rx - 40, ry - 20, rx + 40, ry + 20, 18, kFg, TF_Center, 600);
-        if (!running_ && active_) p.Text(L"Paused", rx - 40, ry + 16, rx + 40, ry + 32, 10, kMuted, TF_Center);
-        const wchar_t* label = finished_ ? (isBreak_ ? L"Break Complete" : L"Focus Complete") : active_ ? (isBreak_ ? L"Break Timer" : L"Focus Timer") : L"Focus Timer";
-        const float bl = 172, br = kContentR, bh = 28;
-        p.Text(label, bl, kPadT + 2, br, kPadT + 24, 13.5f, finished_ ? kRed : kFg, TF_Ellipsis, 600);
-        auto button = [&](int id, const wchar_t* text, float t) {
-            p.Fill(bl, t, br, t + bh, bh / 2, MixColor(kTile, kTileHover, HoverAmt(id, c.now)));  // Full pill.
-            p.Text(text, bl, t, br, t + bh, 12, kFg, TF_Center, 600);
-            Hit(bl, t, br, t + bh, id);
-        };
-        // Fixed rows: Pause and Stop take the first two slots, so nothing moves under the pointer but the label.
-        if (active_) {
-            button(4, running_ ? L"Pause" : L"Resume", 56);
-            button(5, L"Stop", 92);
-        } else {
-            button(1, L"25 min focus", 56);
-            button(2, L"50 min focus", 92);
-            button(3, L"5 min break", 128);
-        }
-    }
-protected:
-    void Click(int id) override {
-        const ULONGLONG now = GetTickCount64();
-        if (id >= 1 && id <= 3) {
-            static const int mins[] = {0, 25, 50, 5};
-            total_ = mins[id] * 60;
-            isBreak_ = id == 3;
-            endsAt_ = now + (ULONGLONG)total_ * 1000;
-            active_ = running_ = true;
-            finished_ = false;
-        } else if (id == 4 && active_) {
-            if (running_) { remaining_ = endsAt_ > now ? endsAt_ - now : 0; running_ = false; }
-            else { endsAt_ = now + remaining_; running_ = true; }
-        } else if (id == 5) {
-            active_ = running_ = finished_ = false;
-        }
-        Arm();
-        sv_->Refresh();
-    }
-private:
-    ULONGLONG Remaining() const {
-        if (!active_) return 0;
-        if (!running_) return remaining_;
-        const ULONGLONG now = GetTickCount64();
-        return endsAt_ > now ? endsAt_ - now : 0;
-    }
-    void Tick() {
-        const ULONGLONG now = GetTickCount64();
-        bool changed = false;
-        if (active_ && running_ && Remaining() == 0) {  // computed from endsAt, never by counting ticks
-            active_ = running_ = false;
-            finished_ = true;
-            finishedUntil_ = now + 6000;
-            MessageBeep(MB_ICONASTERISK);
-            changed = true;
-        } else if (finished_ && now >= finishedUntil_) {
-            finished_ = false;
-            changed = true;
-        }
-        Arm();
-        if (changed) sv_->Refresh(); else sv_->Invalidate();
-    }
-    // Visible: one paint per displayed second. Hidden: a single one-shot at the deadline. Idle: nothing.
-    void Arm() {
-        if (!sv_) return;
-        const bool visible = vis_[0] || vis_[1];
-        const ULONGLONG now = GetTickCount64();
-        UINT ms = 0;
-        if (finished_) ms = (UINT)(finishedUntil_ > now ? finishedUntil_ - now : 0) + 20;
-        else if (active_ && running_) {
-            const ULONGLONG rem = Remaining();
-            ms = visible ? (UINT)(rem % 1000) + 20 : (UINT)rem + 20;
-            if (ms < 20) ms = 20;
-        }
-        if (ms) sv_->SetTimer(this, ms, [this] { Tick(); });
-        else sv_->KillTimer(this);
-    }
-    bool active_ = false, running_ = false, isBreak_ = false, finished_ = false;
-    bool vis_[2] = {false, false};
-    int total_ = 0;
-    ULONGLONG endsAt_ = 0, remaining_ = 0, finishedUntil_ = 0;
-};
 
 IdlePage g_idlePage;
-CalendarPage g_calendarPage;
-WeatherPage g_weatherPage;
 HardwarePage g_hardwarePage;
-TimerModule g_timerModule;
 
 #line 1 "bar/shelf.inc"
 // ---- Shelf and Dropshelf (P6c): a page of dropped things, kept on D:, with OLE drop on every bubble ----
@@ -6081,7 +5666,8 @@ void ShelfDropDwell() {
 // ---- The module list: collapsed content, alerts, and the dashboard pages (sorted by DashboardOrder) ----
 IModule* AlertsModuleInstance();  // topbar/alerts/alerts.inc
 IModule* TransfersModuleInstance();  // topbar/bar/transfers.inc: PCTracker phone <-> PC transfers
-IModule* const g_modules[] = {&g_clockModule, &g_mediaModule, AlertsModuleInstance(), &g_idlePage, &g_calendarPage, &g_weatherPage, &g_hardwarePage, &g_timerModule, &g_shelf, TransfersModuleInstance()};
+IModule* PhoneModuleInstance();  // topbar/bar/phone.inc: the phone page and the collapsed indicator
+IModule* const g_modules[] = {&g_clockModule, &g_mediaModule, AlertsModuleInstance(), &g_idlePage, PhoneModuleInstance(), &g_hardwarePage, &g_shelf, TransfersModuleInstance()};
 
 #line 1 "bar/placement.inc"
 // ---- Bar placement and panels ----
@@ -8033,6 +7619,7 @@ public:
     bool Animating(View v) const override { return v == View::Alert && !SpringsSettled(); }
     void OnSettings(const Settings&) override { pctLayout_.Reset(); }  // The font may have changed.
     void OnVisibility(View v, bool shown) override {
+        if (hasCur_ && cur_.kind == AK::Notification) Wh_Log(L"alerts: notification view %s", shown ? L"shown" : L"hidden");
         if (v != View::Alert) return;
         visible_ = shown;
         if (!shown) hovered_ = false;
@@ -8126,6 +7713,7 @@ private:
 // ---- Queue ----
 
 void AlertsModule::Present() {
+    if (cur_.kind == AK::Notification) Wh_Log(L"alerts: present notification (ms=%d)", cur_.ms);
     hovered_ = false;
     press_.Snap(0);
     if (cur_.remaining <= 0) cur_.remaining = cur_.ms;
@@ -8160,6 +7748,10 @@ void AlertsModule::Next() {
 }
 
 void AlertsModule::Enqueue(AItem it) {
+    if (it.kind == AK::Notification)   // diagnostics (kinds and counts only)
+        Wh_Log(L"alerts: enqueue notification fs=%d sv=%d hasCur=%d curKind=%d pending=%d vis=%d covered=%d",
+               (int)g_fullscreen, sv_ ? 1 : 0, (int)hasCur_, hasCur_ ? (int)cur_.kind : -1, (int)pending_.size(),
+               (int)visible_, (int)g_covered);
     if (g_fullscreen || !sv_) return;  // The bar is hidden; toasts are back, nothing to show later.
     it.remaining = it.ms;
     switch (it.kind) {
@@ -9017,8 +8609,31 @@ DWORD WINAPI AlBtThread(void*) {
     return 0;
 }
 
+// ShellExperienceHost draws the toasts (and hosts panel-split's hook). It can be blocked on purpose (2026-12-01:
+// notifications in the island only, D:\pct-drive\shell-block): then no hook message ever comes. Checked at most
+// every 10 s (a process snapshot).
+bool AlShellExperienceHostRunning() {
+    static ULONGLONG at = 0;
+    static bool running = true;
+    const ULONGLONG now = GetTickCount64();
+    if (at && now - at < 10000) return running;
+    at = now;
+    running = false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) { running = true; return running; }   // unknown: keep the hook behaviour
+    PROCESSENTRY32W pe{sizeof(pe)};
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (!_wcsicmp(pe.szExeFile, L"ShellExperienceHost.exe")) { running = true; break; }
+    }
+    CloseHandle(snap);
+    return running;
+}
+
+// The hook is usable only while it was seen AND its host process runs.
+bool AlHookActive() { return g_alHookSeen && AlShellExperienceHostRunning(); }
+
 // Notifications: the listener is only read when a toast appears (panel-split posts a message), with a slow
-// safety poll. Without that hook the safety poll runs every 5 s and shows what it finds, as the old mod did.
+// safety poll. Without that hook (or with ShellExperienceHost blocked) a 2 s poll shows what it finds.
 DWORD WINAPI AlNotifThread(void*) {
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -9034,6 +8649,7 @@ DWORD WINAPI AlNotifThread(void*) {
             if (WaitForSingleObject(g_alStop, tries < 2 ? 3000 : 60000) == WAIT_OBJECT_0) return 0;
         }
         g_alListener = listener;
+        Wh_Log(L"alerts: notification listener ready");
         g_services.Post([] { if (g_alMod) g_alMod->OnListenerOk(true); });
         std::set<uint32_t> seen;
         bool first = true;
@@ -9055,15 +8671,22 @@ DWORD WINAPI AlNotifThread(void*) {
                     it.kind = AK::Notification;
                     it.nid = id;
                     it.ms = 7000;  // The toast is gone, so this is the reading time.
-                    auto info = un.AppInfo();
-                    auto disp = info.DisplayInfo();
-                    std::wstring app = disp.DisplayName().c_str();
+                    // App info can throw for an unpackaged app registered by AppUserModelId only (PCTracker.Phone:
+                    // the phone's notifications): that used to drop the whole notification silently (2026-12-01).
+                    std::wstring app, aumid;
+                    winrt::Windows::ApplicationModel::AppDisplayInfo disp{nullptr};
+                    try {
+                        auto info = un.AppInfo();
+                        try { aumid = info.AppUserModelId().c_str(); } catch (...) {}
+                        try { disp = info.DisplayInfo(); app = disp.DisplayName().c_str(); } catch (...) { disp = nullptr; }
+                    } catch (...) {}
+                    if (app.empty() && aumid == L"PCTracker.Phone") app = L"PCTracker Phone";
                     std::wstring lower = app;
                     std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
                     if (lower.find(L"powershell") != std::wstring::npos || lower.find(L"pwsh") != std::wstring::npos ||
                         lower.find(L"cmd.exe") != std::wstring::npos || lower.find(L"conhost.exe") != std::wstring::npos) continue;
-                    it.key = info.AppUserModelId().c_str();
-                    try {
+                    it.key = aumid;
+                    if (disp) try {
                         auto stream = disp.GetLogo({32.0f, 32.0f}).OpenReadAsync().get();
                         const uint32_t size = (uint32_t)stream.Size();
                         if (size > 0 && size < (4u << 20)) {
@@ -9085,15 +8708,20 @@ DWORD WINAPI AlNotifThread(void*) {
                     if (it.sub.size() > 160) { it.sub.resize(160); it.sub += L"..."; }
                     it.hint = app.empty() ? AlT(L"alert.notif.tap", L"Tap to open") : AlFmt(AlT(L"alert.notif.tap.app", L"Tap to open %s"), app.c_str());
                     g_services.Post([it] { if (g_alMod) g_alMod->Enqueue(it); });
-                } catch (...) {}
+                } catch (const winrt::hresult_error& e) {
+                    Wh_Log(L"alerts: a notification could not be read 0x%08X", (unsigned)e.code().value);
+                } catch (...) {
+                    Wh_Log(L"alerts: a notification could not be read");
+                }
             }
             for (auto it = seen.begin(); it != seen.end();) it = current.count(*it) ? std::next(it) : seen.erase(it);
+            if (found) Wh_Log(L"alerts: %u toasts listed, %d new (shown: %d)", list.Size(), found, pop ? 1 : 0);  // counts only
             return found;
         };
         try { poll(false); } catch (...) {}
         HANDLE h[2] = {g_alStop, g_alWake};
         for (;;) {
-            const DWORD w = WaitForMultipleObjects(2, h, FALSE, g_alHookSeen ? 30000 : 5000);
+            const DWORD w = WaitForMultipleObjects(2, h, FALSE, AlHookActive() ? 30000 : 2000);
             if (w == WAIT_OBJECT_0) break;
             try {
                 if (w == WAIT_OBJECT_0 + 1) {
@@ -9103,10 +8731,12 @@ DWORD WINAPI AlNotifThread(void*) {
                         if (poll(true) > 0) break;
                     }
                 } else {
-                    poll(!g_alHookSeen);
+                    poll(!AlHookActive());
                 }
-            } catch (const winrt::hresult_error&) {
+            } catch (const winrt::hresult_error& e) {
                 // E_NOTIMPL and REGDB_E_CLASSNOTREG while the subsystem is not ready: quiet retry.
+                static int logged = 0;
+                if (logged++ < 5) Wh_Log(L"alerts: listener poll failed 0x%08X", (unsigned)e.code().value);
             } catch (...) {}
         }
     } catch (...) {
@@ -9591,12 +9221,11 @@ ULONGLONG WallMs() {
 }
 
 const std::wstring& XferBase() {
-    static std::wstring dir;
-    if (dir.empty()) {
+    static const std::wstring dir = [] {  // magic static: PhoneThread and XferThread both call this
         wchar_t buf[MAX_PATH] = {};
         GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-        dir = std::wstring(buf) + L"\\PCTracker";
-    }
+        return std::wstring(buf) + L"\\PCTracker";
+    }();
     return dir;
 }
 std::wstring XferDir() { return XferBase() + L"\\status"; }
@@ -10027,6 +9656,1476 @@ DWORD WINAPI XferThread(void*) {
             else {
                 // os.replace is a delete plus a rename: let it land before reading.
                 if (WaitForSingleObject(g_xfStop, 30) == WAIT_OBJECT_0) stop = true;
+                else {
+                    readAndPost();
+                    lost = !FindNextChangeNotification(watch);  // The folder was deleted: watch it again.
+                }
+            }
+        }
+        FindCloseChangeNotification(watch);
+        if (stop) return 0;
+    }
+}
+
+#line 1 "bar/phonepanel.inc"
+// ---- Phone panel (round PH, PH3): WebView2 in a window that drops from the island ----
+// Flow: OpenPhonePanel writes control\phone\<random>.json {action:"panel_open", nonce}, starts WebView2 in the
+// background, and waits for status\phone_panel.json with the same nonce (a ticket for the agent's 127.0.0.1 server,
+// single use). Then it navigates to http://127.0.0.1:<port>/open?t=<ticket> and drops the panel. Every other
+// navigation, new window and sub-resource is refused. The panel is a plain (not layered) topmost popup that does not
+// take focus until the user clicks into it (SPIKE-PHONE-ISLAND section 3). Hidden for phonePanelGraceSec the browser
+// stays suspended; after that the controller is closed and the window destroyed, so a closed panel costs no RAM.
+// Lifetime rules (windhawk-mod-traps): every WebView2 callback checks g_pp.gen, handlers are removed before Close(),
+// and PhonePanelShutdown waits for an in-flight creation before the DLL can unload.
+
+constexpr wchar_t kPpClass[] = L"WH_TopBar_PhonePanel";
+constexpr wchar_t kPpHostClass[] = L"WH_TopBar_PhonePanelHost";
+constexpr UINT_PTR kPpPollTimer = 1;
+constexpr UINT_PTR kPpAnimTimer = 2;
+constexpr UINT_PTR kPpTicketTimer = 3;
+constexpr UINT_PTR kPpGraceTimer = 4;
+constexpr UINT kPpPollMs = 80;
+constexpr UINT kPpAnimFrameMs = 15;
+constexpr UINT kPpTicketPollMs = 100;
+constexpr ULONGLONG kPpControllerWaitMs = 10000;  // From the ticket to a ready browser, or give up.
+constexpr ULONGLONG kPpIgnoreForegroundMs = 300;  // A focus change queued just before the open must not close it.
+constexpr UINT WM_PP_ESC = WM_APP + 41;
+constexpr float kPpRadiusDip = 12.0f;
+constexpr COREWEBVIEW2_COLOR kPpBg = {255, 20, 20, 20};  // The page paints over this; it only shows before the first frame.
+
+struct PpSettings {
+    bool enabled = true;
+    int widthDip = 400, heightDip = 860, gapDip = 6, animMs = 220, ticketWaitMs = 4000, graceSec = 90, leaveMs = 900;
+    bool closeOnLeave = true, disableGpu = false, blockExternal = true;
+    std::wstring loaderDir;
+};
+
+PpSettings PpReadSettings() {
+    PpSettings s;
+    auto num = [](PCWSTR name, int def, int lo, int hi) {
+        const int v = Wh_GetIntSetting(name);
+        return v >= lo && v <= hi ? v : def;
+    };
+    s.enabled = Wh_GetIntSetting(L"phonePanel") != 0;
+    s.widthDip = num(L"phonePanelWidth", 400, 280, 900);
+    s.heightDip = num(L"phonePanelHeight", 860, 400, 1600);
+    s.gapDip = num(L"phonePanelGap", 6, 0, 60);
+    s.animMs = num(L"phonePanelAnimMs", 220, 0, 1000);
+    s.ticketWaitMs = num(L"phonePanelTicketWaitMs", 4000, 500, 30000);
+    s.graceSec = num(L"phonePanelGraceSec", 90, 0, 3600);
+    s.leaveMs = num(L"phonePanelLeaveMs", 900, 100, 10000);
+    s.closeOnLeave = Wh_GetIntSetting(L"phonePanelCloseOnLeave") != 0;
+    s.disableGpu = Wh_GetIntSetting(L"phonePanelDisableGpu") != 0;
+    s.blockExternal = Wh_GetIntSetting(L"phonePanelBlockExternal") != 0;
+    if (PCWSTR v = Wh_GetStringSetting(L"phonePanelLoaderDir")) { s.loaderDir = v; Wh_FreeStringSetting(v); }
+    return s;
+}
+
+// A refcounted COM callback around a lambda. WebView2 owns it after the add_/Create call; it frees itself.
+template <class I, class... A>
+struct PpCb final : I {
+    std::function<HRESULT(A...)> fn;
+    const IID* iid;
+    LONG rc = 1;
+    PpCb(const IID& i, std::function<HRESULT(A...)> f) : fn(std::move(f)), iid(&i) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID r, void** o) override {
+        if (r == IID_IUnknown || r == *iid) { *o = static_cast<I*>(this); AddRef(); return S_OK; }
+        *o = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&rc); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG n = InterlockedDecrement(&rc);
+        if (!n) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(A... a) override { return fn ? fn(a...) : S_OK; }
+};
+
+// The environment options: only the browser arguments are used (GPU off on request).
+struct PpEnvOptions final : ICoreWebView2EnvironmentOptions {
+    std::wstring args;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID r, void** o) override {
+        if (r == IID_IUnknown || r == IID_ICoreWebView2EnvironmentOptions) { *o = static_cast<ICoreWebView2EnvironmentOptions*>(this); return S_OK; }
+        *o = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }  // One static object (g_ppOptions), never freed.
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    static HRESULT Str(const std::wstring& s, LPWSTR* out) {
+        *out = (LPWSTR)CoTaskMemAlloc((s.size() + 1) * sizeof(wchar_t));
+        if (!*out) return E_OUTOFMEMORY;
+        memcpy(*out, s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR* v) override { return Str(args, v); }
+    HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_Language(LPWSTR* v) override { return Str(L"", v); }
+    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(LPWSTR* v) override { return Str(L"86.0.616.0", v); }  // Must be a valid version: an empty one makes WebView2 refuse to start (live 2026-11-30).
+    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL* v) override { *v = FALSE; return S_OK; }
+    HRESULT STDMETHODCALLTYPE put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL) override { return S_OK; }
+};
+PpEnvOptions g_ppOptions;
+
+typedef HRESULT(STDAPICALLTYPE* PpCreateEnvFn)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*,
+                                               ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
+
+struct PhonePanel {
+    PpSettings cfg;
+    HWND wnd = nullptr, host = nullptr;
+    bool classes = false;
+    HMODULE loader = nullptr;
+    PpCreateEnvFn createEnv = nullptr;
+    ICoreWebView2Environment* env = nullptr;
+    ICoreWebView2Controller* ctl = nullptr;
+    ICoreWebView2* wv = nullptr;
+    EventRegistrationToken tokStart{}, tokNewWin{}, tokDone{}, tokProc{}, tokRes{}, tokKey{};
+    bool tokenSet = false;
+    bool envPending = false, ctlPending = false, ctlReady = false;
+    uint32_t gen = 1;
+    PhonePanelState state = PhonePanelState::Idle;
+    std::wstring view = L"hub", pkg, nonce, url, origin, wsOrigin;
+    bool haveUrl = false, retried = false;
+    ULONGLONG waitDeadline = 0, urlTick = 0, shownTick = 0;
+    bool shown = false;     // The window is on screen (also while it closes).
+    bool closing = false;
+    bool engaged = false;   // The user clicked in: the panel owns the keyboard until it closes.
+    HWND prevFg = nullptr;
+    RECT mon{};
+    int x = 0, y = 0, w = 0, h = 0;
+    float animFrom = 0, animTo = 0, reveal = 0;
+    ULONGLONG animStart = 0;
+    ULONGLONG leaveSince = 0;
+    HWINEVENTHOOK fgHook = nullptr;
+    std::wstring unavailText;
+    ULONGLONG unavailTick = 0;
+};
+PhonePanel g_pp;
+
+// ---- small helpers ----
+ULONGLONG PpNow() { return GetTickCount64(); }
+
+std::wstring PpRandomHex(int bytes) {
+    BYTE b[32] = {};
+    if (bytes > 32) bytes = 32;
+    if (!SystemFunction036(b, (ULONG)bytes)) {
+        // Never fall back to a weak value silently: mix what the clock offers, it is only a replay guard.
+        LARGE_INTEGER c; QueryPerformanceCounter(&c);
+        for (int i = 0; i < bytes; i++) b[i] = (BYTE)((c.QuadPart >> (i % 8)) ^ (WallMs() >> (i % 7)) ^ (i * 131));
+    }
+    static const wchar_t* hex = L"0123456789abcdef";
+    std::wstring s;
+    for (int i = 0; i < bytes; i++) { s += hex[b[i] >> 4]; s += hex[b[i] & 15]; }
+    return s;
+}
+
+bool PpSafeToken(const std::wstring& s, size_t lo, size_t hi, bool allowDot) {
+    if (s.size() < lo || s.size() > hi) return false;
+    for (wchar_t c : s) {
+        const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'-' || c == L'_' ||
+                        (allowDot && (c == L'.' || c == L'~'));
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// The pieces of the agent's tiny JSON that the panel needs. Values with escapes are refused.
+bool PpJsonField(const std::string& t, const char* key, std::string& out) {
+    const std::string k = std::string("\"") + key + "\"";
+    size_t p = t.find(k);
+    if (p == std::string::npos) return false;
+    p += k.size();
+    while (p < t.size() && (t[p] == ' ' || t[p] == '\t' || t[p] == '\r' || t[p] == '\n')) p++;
+    if (p >= t.size() || t[p] != ':') return false;
+    p++;
+    while (p < t.size() && (t[p] == ' ' || t[p] == '\t' || t[p] == '\r' || t[p] == '\n')) p++;
+    if (p >= t.size()) return false;
+    if (t[p] == '"') {
+        const size_t e = t.find('"', p + 1);
+        if (e == std::string::npos) return false;
+        out = t.substr(p + 1, e - p - 1);
+        return out.find('\\') == std::string::npos;
+    }
+    size_t e = p;
+    while (e < t.size() && (isdigit((unsigned char)t[e]) || t[e] == '-' || t[e] == '.')) e++;
+    out = t.substr(p, e - p);
+    return !out.empty();
+}
+
+// The agent replaces the file (os.replace): share delete, or a read could block its write.
+bool PpReadSmall(const std::wstring& path, std::string& out) {
+    out.clear();
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    bool ok = GetFileSizeEx(f, &sz) && sz.QuadPart <= 16384;
+    if (ok) {
+        out.resize((size_t)sz.QuadPart);
+        DWORD n = 0;
+        ok = ReadFile(f, out.empty() ? nullptr : &out[0], (DWORD)out.size(), &n, nullptr) && n == out.size();
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+bool PpPidDead(DWORD pid) {
+    if (!pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_INVALID_PARAMETER;  // Access denied: it exists (another integrity level).
+    const bool dead = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+    CloseHandle(h);
+    return dead;
+}
+
+bool PpPrefix(const std::wstring& s, const std::wstring& p) {
+    return s.size() >= p.size() && _wcsnicmp(s.c_str(), p.c_str(), p.size()) == 0;
+}
+
+// Exactly the agent's origin, followed by nothing or a path/query/fragment (not "...:5000.evil.com", not "...@host").
+bool PpOriginUri(const std::wstring& uri, const std::wstring& origin) {
+    if (origin.empty() || !PpPrefix(uri, origin)) return false;
+    if (uri.size() == origin.size()) return true;
+    const wchar_t c = uri[origin.size()];
+    return c == L'/' || c == L'?' || c == L'#';
+}
+
+bool PpAllowedNavigation(const std::wstring& uri) {
+    if (!_wcsicmp(uri.c_str(), L"about:blank")) return true;
+    return PpOriginUri(uri, g_pp.origin);
+}
+
+bool PpAllowedResource(const std::wstring& uri) {
+    return PpAllowedNavigation(uri) || PpOriginUri(uri, g_pp.wsOrigin) || PpPrefix(uri, L"data:") || PpPrefix(uri, L"blob:");
+}
+
+std::wstring PpUserDataDir() {
+    wchar_t buf[MAX_PATH] = {};
+    GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    return std::wstring(buf) + L"\\PCTracker\\webview2";
+}
+
+// Where WebView2Loader.dll is looked for, in this order: the setting, next to the mod DLL (written by the
+// admin-run install script, so not user-writable), then the bar's data folder. The architecture is the host's.
+std::wstring PpFindLoader() {
+    auto exists = [](const std::wstring& p) {
+        const DWORD a = GetFileAttributesW(p.c_str());
+        return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+    };
+    if (!g_pp.cfg.loaderDir.empty()) {
+        std::wstring p = g_pp.cfg.loaderDir + L"\\WebView2Loader.dll";
+        if (exists(p)) return p;
+    }
+    HMODULE self = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&PpFindLoader), &self)) {
+        wchar_t path[MAX_PATH] = {};
+        if (GetModuleFileNameW(self, path, MAX_PATH)) {
+            std::wstring d = path;
+            const size_t cut = d.rfind(L'\\');
+            if (cut != std::wstring::npos) {
+                std::wstring p = d.substr(0, cut) + L"\\local@top-bar-webview2\\WebView2Loader.dll";
+                if (exists(p)) return p;
+            }
+        }
+    }
+    std::wstring p = DataRoot() + (sizeof(void*) == 4 ? L"\\webview2\\x86\\" : L"\\webview2\\x64\\") + L"WebView2Loader.dll";
+    return exists(p) ? p : std::wstring();
+}
+
+void PpSetUnavailable(const wchar_t* why);
+void PpOpen(const wchar_t* view, const wchar_t* pkg, bool retry);
+void PpHide(bool restoreFocus);
+void PpTryProceed();
+void PpDestroyWebView();
+void PpDestroyWindow();
+void PpEngage();
+void PpShowNow();
+
+// ---- the WebView2 side ----
+void PpConfigure() {
+    ICoreWebView2Settings* st = nullptr;
+    if (SUCCEEDED(g_pp.wv->get_Settings(&st)) && st) {
+        st->put_AreDevToolsEnabled(FALSE);
+        st->put_AreDefaultContextMenusEnabled(FALSE);
+        st->put_IsStatusBarEnabled(FALSE);
+        st->put_IsZoomControlEnabled(FALSE);
+        st->put_IsBuiltInErrorPageEnabled(FALSE);
+        st->put_AreHostObjectsAllowed(FALSE);
+        st->put_IsWebMessageEnabled(FALSE);
+        ICoreWebView2Settings3* s3 = nullptr;
+        if (SUCCEEDED(st->QueryInterface(IID_ICoreWebView2Settings3, (void**)&s3)) && s3) { s3->put_AreBrowserAcceleratorKeysEnabled(FALSE); s3->Release(); }
+        ICoreWebView2Settings4* s4 = nullptr;
+        if (SUCCEEDED(st->QueryInterface(IID_ICoreWebView2Settings4, (void**)&s4)) && s4) { s4->put_IsPasswordAutosaveEnabled(FALSE); s4->put_IsGeneralAutofillEnabled(FALSE); s4->Release(); }
+        ICoreWebView2Settings5* s5 = nullptr;
+        if (SUCCEEDED(st->QueryInterface(IID_ICoreWebView2Settings5, (void**)&s5)) && s5) { s5->put_IsPinchZoomEnabled(FALSE); s5->Release(); }
+        ICoreWebView2Settings6* s6 = nullptr;
+        if (SUCCEEDED(st->QueryInterface(IID_ICoreWebView2Settings6, (void**)&s6)) && s6) { s6->put_IsSwipeNavigationEnabled(FALSE); s6->Release(); }
+        st->Release();
+    }
+    ICoreWebView2Controller2* c2 = nullptr;
+    if (SUCCEEDED(g_pp.ctl->QueryInterface(IID_ICoreWebView2Controller2, (void**)&c2)) && c2) { c2->put_DefaultBackgroundColor(kPpBg); c2->Release(); }
+
+    const uint32_t gen = g_pp.gen;
+    using StartCb = PpCb<ICoreWebView2NavigationStartingEventHandler, ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*>;
+    g_pp.wv->add_NavigationStarting(new StartCb(IID_ICoreWebView2NavigationStartingEventHandler,
+        [gen](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* a) -> HRESULT {
+            if (gen != g_pp.gen || !a) return S_OK;
+            LPWSTR uri = nullptr;
+            if (SUCCEEDED(a->get_Uri(&uri)) && uri) {
+                if (!PpAllowedNavigation(uri)) a->put_Cancel(TRUE);
+                CoTaskMemFree(uri);
+            } else {
+                a->put_Cancel(TRUE);
+            }
+            return S_OK;
+        }), &g_pp.tokStart);
+    using WinCb = PpCb<ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs*>;
+    g_pp.wv->add_NewWindowRequested(new WinCb(IID_ICoreWebView2NewWindowRequestedEventHandler,
+        [gen](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* a) -> HRESULT {
+            if (a) a->put_Handled(TRUE);  // Never a second window.
+            return S_OK;
+        }), &g_pp.tokNewWin);
+    using DoneCb = PpCb<ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*>;
+    g_pp.wv->add_NavigationCompleted(new DoneCb(IID_ICoreWebView2NavigationCompletedEventHandler,
+        [gen](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* a) -> HRESULT {
+            if (gen != g_pp.gen || !a || !g_pp.haveUrl) return S_OK;
+            BOOL ok = TRUE;
+            a->get_IsSuccess(&ok);
+            if (ok) return S_OK;
+            COREWEBVIEW2_WEB_ERROR_STATUS es = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+            a->get_WebErrorStatus(&es);
+            if (es == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) return S_OK;  // A blocked navigation or about:blank.
+            Wh_Log(L"Phone panel: navigation failed (%d)", (int)es);
+            PostMessageW(g_pp.wnd, WM_APP + 42, 0, 0);  // Retry once, from the message loop (not inside the callback).
+            return S_OK;
+        }), &g_pp.tokDone);
+    using ProcCb = PpCb<ICoreWebView2ProcessFailedEventHandler, ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*>;
+    g_pp.wv->add_ProcessFailed(new ProcCb(IID_ICoreWebView2ProcessFailedEventHandler,
+        [gen](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*) -> HRESULT {
+            if (gen != g_pp.gen) return S_OK;
+            Wh_Log(L"Phone panel: browser process failed");
+            PostMessageW(g_pp.wnd, WM_APP + 42, 0, 0);
+            return S_OK;
+        }), &g_pp.tokProc);
+    if (g_pp.cfg.blockExternal) {
+        g_pp.wv->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+        using ResCb = PpCb<ICoreWebView2WebResourceRequestedEventHandler, ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs*>;
+        g_pp.wv->add_WebResourceRequested(new ResCb(IID_ICoreWebView2WebResourceRequestedEventHandler,
+            [gen](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* a) -> HRESULT {
+                if (gen != g_pp.gen || !a || !g_pp.env) return S_OK;
+                ICoreWebView2WebResourceRequest* rq = nullptr;
+                bool allow = false;
+                if (SUCCEEDED(a->get_Request(&rq)) && rq) {
+                    LPWSTR uri = nullptr;
+                    if (SUCCEEDED(rq->get_Uri(&uri)) && uri) { allow = PpAllowedResource(uri); CoTaskMemFree(uri); }
+                    rq->Release();
+                }
+                if (!allow) {
+                    ICoreWebView2WebResourceResponse* rsp = nullptr;
+                    if (SUCCEEDED(g_pp.env->CreateWebResourceResponse(nullptr, 403, L"Blocked", L"", &rsp)) && rsp) {
+                        a->put_Response(rsp);
+                        rsp->Release();
+                    }
+                }
+                return S_OK;
+            }), &g_pp.tokRes);
+    }
+    using KeyCb = PpCb<ICoreWebView2AcceleratorKeyPressedEventHandler, ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs*>;
+    g_pp.ctl->add_AcceleratorKeyPressed(new KeyCb(IID_ICoreWebView2AcceleratorKeyPressedEventHandler,
+        [gen](ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs* a) -> HRESULT {
+            if (gen != g_pp.gen || !a) return S_OK;
+            COREWEBVIEW2_KEY_EVENT_KIND k{};
+            UINT vk = 0;
+            a->get_KeyEventKind(&k);
+            a->get_VirtualKey(&vk);
+            if (vk == VK_ESCAPE && (k == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || k == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)) {
+                a->put_Handled(TRUE);
+                PostMessageW(g_pp.wnd, WM_PP_ESC, 0, 0);
+            }
+            return S_OK;
+        }), &g_pp.tokKey);
+    g_pp.tokenSet = true;
+}
+
+void PpStartController() {
+    if (g_pp.ctl || g_pp.envPending || g_pp.ctlPending) return;
+    if (!g_pp.loader) {
+        const std::wstring lp = PpFindLoader();
+        if (lp.empty()) { PpSetUnavailable(L"Phone panel unavailable: WebView2Loader.dll is missing"); return; }
+        g_pp.loader = LoadLibraryExW(lp.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (g_pp.loader) g_pp.createEnv = reinterpret_cast<PpCreateEnvFn>(GetProcAddress(g_pp.loader, "CreateCoreWebView2EnvironmentWithOptions"));
+        if (!g_pp.createEnv) { PpSetUnavailable(L"Phone panel unavailable: WebView2Loader.dll cannot be loaded"); return; }
+    }
+    const std::wstring ud = PpUserDataDir();
+    SHCreateDirectoryExW(nullptr, ud.c_str(), nullptr);
+    g_ppOptions.args = g_pp.cfg.disableGpu ? L"--disable-gpu" : L"";
+    const uint32_t gen = g_pp.gen;
+    g_pp.envPending = true;
+    using EnvCb = PpCb<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT, ICoreWebView2Environment*>;
+    auto* cb = new EnvCb(IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
+        [gen](HRESULT hr, ICoreWebView2Environment* e) -> HRESULT {
+            g_pp.envPending = false;
+            if (gen != g_pp.gen) return S_OK;  // Torn down while it was starting.
+            if (FAILED(hr) || !e) {
+                Wh_Log(L"Phone panel: WebView2 environment failed 0x%08lx", (unsigned long)hr);
+                PpSetUnavailable(L"Phone panel unavailable: WebView2 runtime not found");
+                return S_OK;
+            }
+            e->AddRef();
+            g_pp.env = e;
+            g_pp.ctlPending = true;
+            using CtlCb = PpCb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller*>;
+            auto* cc = new CtlCb(IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+                [gen](HRESULT hr2, ICoreWebView2Controller* c) -> HRESULT {
+                    g_pp.ctlPending = false;
+                    if (gen != g_pp.gen) {
+                        if (SUCCEEDED(hr2) && c) c->Close();  // Nobody wants it any more.
+                        return S_OK;
+                    }
+                    if (FAILED(hr2) || !c) {
+                        Wh_Log(L"Phone panel: WebView2 controller failed 0x%08lx", (unsigned long)hr2);
+                        PpSetUnavailable(L"Phone panel unavailable: WebView2 could not start");
+                        return S_OK;
+                    }
+                    c->AddRef();
+                    g_pp.ctl = c;
+                    c->get_CoreWebView2(&g_pp.wv);
+                    if (!g_pp.wv) { PpSetUnavailable(L"Phone panel unavailable: WebView2 could not start"); return S_OK; }
+                    PpConfigure();
+                    RECT rc;
+                    GetClientRect(g_pp.host, &rc);
+                    c->put_Bounds(rc);
+                    c->put_IsVisible(FALSE);
+                    g_pp.ctlReady = true;
+                    PpTryProceed();
+                    return S_OK;
+                });
+            const HRESULT r = g_pp.env->CreateCoreWebView2Controller(g_pp.host, cc);
+            cc->Release();
+            if (FAILED(r)) {
+                g_pp.ctlPending = false;
+                PpSetUnavailable(L"Phone panel unavailable: WebView2 could not start");
+            }
+            return S_OK;
+        });
+    const HRESULT hr = g_pp.createEnv(nullptr, ud.c_str(), &g_ppOptions, cb);
+    cb->Release();
+    if (FAILED(hr)) {
+        g_pp.envPending = false;
+        Wh_Log(L"Phone panel: CreateCoreWebView2EnvironmentWithOptions 0x%08lx", (unsigned long)hr);
+        PpSetUnavailable(L"Phone panel unavailable: WebView2 runtime not found");
+    }
+}
+
+// Drops every handler, then closes the controller (which ends the browser tree). Safe to call at any time.
+void PpDestroyWebView() {
+    g_pp.gen++;  // Late callbacks (a creation still in flight) now ignore themselves.
+    if (g_pp.wv && g_pp.tokenSet) {
+        g_pp.wv->remove_NavigationStarting(g_pp.tokStart);
+        g_pp.wv->remove_NewWindowRequested(g_pp.tokNewWin);
+        g_pp.wv->remove_NavigationCompleted(g_pp.tokDone);
+        g_pp.wv->remove_ProcessFailed(g_pp.tokProc);
+        if (g_pp.cfg.blockExternal) g_pp.wv->remove_WebResourceRequested(g_pp.tokRes);
+    }
+    if (g_pp.ctl && g_pp.tokenSet) g_pp.ctl->remove_AcceleratorKeyPressed(g_pp.tokKey);
+    g_pp.tokenSet = false;
+    if (g_pp.ctl) g_pp.ctl->Close();
+    if (g_pp.wv) { g_pp.wv->Release(); g_pp.wv = nullptr; }
+    if (g_pp.ctl) { g_pp.ctl->Release(); g_pp.ctl = nullptr; }
+    if (g_pp.env) { g_pp.env->Release(); g_pp.env = nullptr; }
+    g_pp.ctlReady = false;
+}
+
+// ---- the window ----
+float PpEase(float t) {  // Ease out.
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const float u = 1.0f - t;
+    return 1.0f - u * u * u;
+}
+
+void PpApplyReveal() {
+    if (!g_pp.wnd) return;
+    const int rev = std::max(1, (int)(g_pp.h * g_pp.reveal + 0.5f));
+    const int rad = (int)(kPpRadiusDip * Scale() + 0.5f);
+    HRGN rgn = CreateRoundRectRgn(0, 0, g_pp.w + 1, rev + 1, rad * 2, rad * 2);
+    if (!SetWindowRgn(g_pp.wnd, rgn, TRUE)) DeleteObject(rgn);  // On success the system owns it.
+    // The content moves with the edge instead of being uncovered: slide the host up by what is not revealed yet.
+    SetWindowPos(g_pp.host, nullptr, 0, -(g_pp.h - rev), g_pp.w, g_pp.h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void PpArmAnim(float to) {
+    g_pp.animFrom = g_pp.reveal;
+    g_pp.animTo = to;
+    g_pp.animStart = PpNow();
+    if (g_pp.cfg.animMs <= 0) {
+        g_pp.reveal = to;
+        PpApplyReveal();
+        PostMessageW(g_pp.wnd, WM_TIMER, kPpAnimTimer, 0);  // Settle through the same path.
+        return;
+    }
+    SetTimer(g_pp.wnd, kPpAnimTimer, kPpAnimFrameMs, nullptr);
+}
+
+void PpAfterHidden() {
+    g_pp.shown = false;
+    g_pp.closing = false;
+    ShowWindow(g_pp.wnd, SW_HIDE);
+    KillTimer(g_pp.wnd, kPpPollTimer);
+    KillTimer(g_pp.wnd, kPpAnimTimer);
+    if (g_pp.fgHook) { UnhookWinEvent(g_pp.fgHook); g_pp.fgHook = nullptr; }
+    if (g_pp.ctl) g_pp.ctl->put_IsVisible(FALSE);
+    if (g_pp.wv) {
+        g_pp.haveUrl = false;
+        g_pp.wv->Navigate(L"about:blank");  // Drops the agent session's page and its connections while hidden.
+        ICoreWebView2_3* w3 = nullptr;
+        if (SUCCEEDED(g_pp.wv->QueryInterface(IID_ICoreWebView2_3, (void**)&w3)) && w3) {
+            using SuspCb = PpCb<ICoreWebView2TrySuspendCompletedHandler, HRESULT, BOOL>;
+            auto* cb = new SuspCb(IID_ICoreWebView2TrySuspendCompletedHandler, [](HRESULT, BOOL) -> HRESULT { return S_OK; });
+            w3->TrySuspend(cb);
+            cb->Release();
+            w3->Release();
+        }
+    }
+    if (g_pp.state == PhonePanelState::Open) g_pp.state = PhonePanelState::Idle;
+    SetTimer(g_pp.wnd, kPpGraceTimer, (UINT)std::max(1, g_pp.cfg.graceSec) * 1000u, nullptr);
+    if (g_pp.cfg.graceSec <= 0) PostMessageW(g_pp.wnd, WM_TIMER, kPpGraceTimer, 0);
+}
+
+void CALLBACK PpForegroundProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, DWORD) {
+    if (!g_pp.shown || !hwnd || g_pp.closing) return;
+    if (hwnd == g_pp.wnd || GetAncestor(hwnd, GA_ROOT) == g_pp.wnd || hwnd == g_hwnd || hwnd == g_isHwnd) return;
+    if (PpNow() - g_pp.shownTick < kPpIgnoreForegroundMs) return;
+    PpHide(false);  // Another window took over: click-away. Do not pull the focus back.
+}
+
+void PpPlace() {
+    g_pp.mon = g_isMon;
+    const float s = Scale();
+    const int maxH = (int)((g_isMon.bottom - g_isMon.top) - 12 * s);
+    g_pp.w = (int)(g_pp.cfg.widthDip * s + 0.5f);
+    g_pp.h = std::min((int)(g_pp.cfg.heightDip * s + 0.5f), maxH);
+    const int cx = (g_isBody.left + g_isBody.right) / 2;
+    const int margin = (int)(8 * s);
+    g_pp.x = std::max((int)g_isMon.left + margin, std::min(cx - g_pp.w / 2, (int)g_isMon.right - g_pp.w - margin));
+    g_pp.y = std::max((int)g_isBody.bottom, (int)(g_isMon.top + kBarH * s + 0.5f)) + (int)(g_pp.cfg.gapDip * s + 0.5f);
+    const int room = (int)g_isMon.bottom - g_pp.y - margin;
+    if (g_pp.h > room) g_pp.h = std::max(room, (int)(200 * s));
+}
+
+LRESULT CALLBACK PpWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+        case WM_MOUSEACTIVATE: return g_pp.engaged ? MA_ACTIVATE : MA_NOACTIVATE;
+        case WM_PARENTNOTIFY:
+            if (LOWORD(w) == WM_LBUTTONDOWN || LOWORD(w) == WM_RBUTTONDOWN) PpEngage();
+            break;
+        case WM_LBUTTONDOWN: PpEngage(); break;
+        case WM_ACTIVATE:
+            // Lost activation to a window that is not ours while the user owned the panel: click-away.
+            if (LOWORD(w) == WA_INACTIVE && g_pp.engaged && !g_pp.closing) {
+                HWND to = (HWND)l;
+                if (!to || (to != h && GetAncestor(to, GA_ROOT) != h)) PpHide(false);
+            }
+            break;
+        case WM_PP_ESC: PpHide(true); return 0;
+        case WM_APP + 42: {  // Navigation or browser failure: once more with a new ticket, then give up.
+            if (!g_pp.shown && g_pp.state != PhonePanelState::Opening) return 0;
+            if (g_pp.retried) { PpHide(false); PpSetUnavailable(L"Phone panel unavailable: the page could not be loaded"); return 0; }
+            const std::wstring view = g_pp.view, pkg = g_pp.pkg;
+            PpDestroyWebView();
+            PpOpen(view.c_str(), pkg.empty() ? nullptr : pkg.c_str(), true);
+            return 0;
+        }
+        case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED: PpHide(false); return 0;
+        case WM_ERASEBKGND: {
+            HDC dc = (HDC)w;
+            RECT rc;
+            GetClientRect(h, &rc);
+            HBRUSH b = CreateSolidBrush(RGB(kPpBg.R, kPpBg.G, kPpBg.B));
+            FillRect(dc, &rc, b);
+            DeleteObject(b);
+            return 1;
+        }
+        case WM_TIMER:
+            switch (w) {
+                case kPpAnimTimer: {
+                    const float t = g_pp.cfg.animMs <= 0 ? 1.0f : (float)(PpNow() - g_pp.animStart) / (float)g_pp.cfg.animMs;
+                    if (g_pp.cfg.animMs > 0) g_pp.reveal = g_pp.animFrom + (g_pp.animTo - g_pp.animFrom) * PpEase(t);
+                    PpApplyReveal();
+                    if (t >= 1.0f) {
+                        KillTimer(h, kPpAnimTimer);
+                        g_pp.reveal = g_pp.animTo;
+                        if (g_pp.ctl) g_pp.ctl->NotifyParentWindowPositionChanged();
+                        if (g_pp.closing) PpAfterHidden();
+                    }
+                    return 0;
+                }
+                case kPpPollTimer: {
+                    if (!g_pp.shown) { KillTimer(h, kPpPollTimer); return 0; }
+                    POINT pt;
+                    GetCursorPos(&pt);
+                    if (g_fullscreen || g_hidden || !g_isHwnd || !EqualRect(&g_isMon, &g_pp.mon)) { PpHide(false); return 0; }
+                    if (!g_pp.closing) {
+                        // Just under the island: the bar keeps asserting itself, so does the panel.
+                        if (GetWindow(h, GW_HWNDPREV) != g_isHwnd)
+                            SetWindowPos(h, g_isHwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        RECT pr{g_pp.x, g_pp.y, g_pp.x + g_pp.w, g_pp.y + (int)(g_pp.h * g_pp.reveal)};
+                        const bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_RBUTTON) & 0x8000);
+                        if (!g_pp.engaged && down && PtInRect(&pr, pt)) PpEngage();  // Backs up WM_PARENTNOTIFY.
+                        if (g_pp.engaged) {
+                            HWND fg = GetForegroundWindow();
+                            if (fg && fg != h && GetAncestor(fg, GA_ROOT) != h && PpNow() - g_pp.shownTick > kPpIgnoreForegroundMs) PpHide(false);
+                        } else if (g_pp.cfg.closeOnLeave) {
+                            RECT zone;
+                            UnionRect(&zone, &g_isBody, &pr);
+                            InflateRect(&zone, (int)(8 * Scale()), (int)(8 * Scale()));
+                            if (PtInRect(&zone, pt) || down) g_pp.leaveSince = 0;
+                            else if (!g_pp.leaveSince) g_pp.leaveSince = PpNow();
+                            else if (PpNow() - g_pp.leaveSince >= (ULONGLONG)g_pp.cfg.leaveMs) PpHide(false);
+                        }
+                    }
+                    return 0;
+                }
+                case kPpTicketTimer: {
+                    if (g_pp.state != PhonePanelState::Opening) { KillTimer(h, kPpTicketTimer); return 0; }
+                    if (!g_pp.haveUrl) {
+                        std::string txt;
+                        const std::wstring path = XferBase() + L"\\status\\phone_panel.json";
+                        if (PpReadSmall(path, txt)) {
+                            std::string nonce, ticket, port, exp, pid;
+                            PpJsonField(txt, "nonce", nonce);
+                            if (Wide(nonce) == g_pp.nonce) {  // Someone else's or an old file: leave it and keep waiting.
+                                const bool okT = PpJsonField(txt, "ticket", ticket) && PpJsonField(txt, "port", port);
+                                PpJsonField(txt, "exp", exp);
+                                PpJsonField(txt, "pid", pid);
+                                const int p = okT ? atoi(port.c_str()) : 0;
+                                ULONGLONG e = exp.empty() ? 0 : (ULONGLONG)_strtoui64(exp.c_str(), nullptr, 10);
+                                if (e && e < 100000000000ULL) e *= 1000;  // Seconds, not milliseconds.
+                                const std::wstring wt = Wide(ticket);
+                                DeleteFileW(path.c_str());  // Read once; the ticket is single-use anyway.
+                                if (!okT || p < 1 || p > 65535 || !PpSafeToken(wt, 8, 256, true) || (e && WallMs() > e) ||
+                                    PpPidDead((DWORD)atoi(pid.c_str()))) {
+                                    KillTimer(h, kPpTicketTimer);
+                                    PpSetUnavailable(L"Phone panel unavailable: the agent gave no valid ticket");
+                                    return 0;
+                                }
+                                wchar_t o[64];
+                                swprintf(o, 64, L"http://127.0.0.1:%d", p);
+                                g_pp.origin = o;
+                                swprintf(o, 64, L"ws://127.0.0.1:%d", p);
+                                g_pp.wsOrigin = o;
+                                g_pp.url = g_pp.origin + L"/open?t=" + wt;
+                                if (g_pp.view == L"mirror") {
+                                    g_pp.url += L"&view=mirror";
+                                    if (!g_pp.pkg.empty()) g_pp.url += L"&pkg=" + g_pp.pkg;
+                                }
+                                g_pp.haveUrl = true;
+                                g_pp.urlTick = PpNow();
+                            }
+                        }
+                        if (!g_pp.haveUrl && PpNow() > g_pp.waitDeadline) {
+                            KillTimer(h, kPpTicketTimer);
+                            PpSetUnavailable(L"Phone panel unavailable: the agent did not answer");
+                            return 0;
+                        }
+                    } else if (!g_pp.ctlReady && PpNow() - g_pp.urlTick > kPpControllerWaitMs) {
+                        KillTimer(h, kPpTicketTimer);
+                        PpSetUnavailable(L"Phone panel unavailable: WebView2 took too long to start");
+                        return 0;
+                    }
+                    if (g_pp.haveUrl) {
+                        PpTryProceed();
+                        if (g_pp.ctlReady) KillTimer(h, kPpTicketTimer);  // Else keep watching the start-up deadline.
+                    }
+                    return 0;
+                }
+                case kPpGraceTimer:
+                    KillTimer(h, kPpGraceTimer);
+                    if (!g_pp.shown && g_pp.state != PhonePanelState::Opening) {
+                        PpDestroyWebView();  // The browser tree exits: a closed panel costs no RAM.
+                        PpDestroyWindow();
+                    }
+                    return 0;
+            }
+            break;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+void PpEnsureWindow() {
+    if (g_pp.wnd) return;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    if (!g_pp.classes) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = PpWndProc;
+        wc.hInstance = inst;
+        wc.lpszClassName = kPpClass;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = nullptr;
+        RegisterClassW(&wc);
+        WNDCLASSW hc{};
+        hc.lpfnWndProc = DefWindowProcW;  // Passes WM_PARENTNOTIFY up to the panel.
+        hc.hInstance = inst;
+        hc.lpszClassName = kPpHostClass;
+        hc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassW(&hc);
+        g_pp.classes = true;
+    }
+    PpPlace();
+    g_pp.wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, kPpClass, L"Phone", WS_POPUP, g_pp.x, g_pp.y,
+                               g_pp.w, g_pp.h, nullptr, nullptr, inst, nullptr);
+    if (!g_pp.wnd) return;
+    g_pp.host = CreateWindowExW(0, kPpHostClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, g_pp.w, g_pp.h,
+                                g_pp.wnd, nullptr, inst, nullptr);
+    // The region draws the 12 px corners: keep Windows from rounding (and outlining) the window a second time.
+    const DWORD noRound = 1;  // DWMWCP_DONOTROUND
+    DwmSetWindowAttribute(g_pp.wnd, 33, &noRound, sizeof(noRound));  // DWMWA_WINDOW_CORNER_PREFERENCE
+    const DWORD noBorder = 0xFFFFFFFE;  // DWMWA_COLOR_NONE
+    DwmSetWindowAttribute(g_pp.wnd, 34, &noBorder, sizeof(noBorder));  // DWMWA_BORDER_COLOR
+}
+
+void PpDestroyWindow() {
+    if (g_pp.host) { DestroyWindow(g_pp.host); g_pp.host = nullptr; }
+    if (g_pp.wnd) { DestroyWindow(g_pp.wnd); g_pp.wnd = nullptr; }
+    g_pp.shown = g_pp.closing = g_pp.engaged = false;
+}
+
+void PpSetUnavailable(const wchar_t* why) {
+    Wh_Log(L"%s", why);
+    g_pp.unavailText = why;
+    g_pp.unavailTick = PpNow();
+    if (g_pp.shown) { g_pp.state = PhonePanelState::Unavailable; PpHide(false); }
+    g_pp.state = PhonePanelState::Unavailable;
+    g_pp.haveUrl = false;
+    if (g_pp.wnd) {
+        KillTimer(g_pp.wnd, kPpTicketTimer);
+        if (!g_pp.shown) SetTimer(g_pp.wnd, kPpGraceTimer, 1000, nullptr);  // Tear it all down soon; nothing to show.
+    }
+}
+
+// Takes the keyboard: only after the user clicked into the panel (never on hover, open or a remote update).
+void PpEngage() {
+    if (g_pp.engaged || !g_pp.shown || g_pp.closing || !g_pp.wnd) return;
+    g_pp.engaged = true;
+    g_pp.leaveSince = 0;
+    LONG_PTR ex = GetWindowLongPtrW(g_pp.wnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(g_pp.wnd, GWL_EXSTYLE, ex & ~(LONG_PTR)WS_EX_NOACTIVATE);
+    AllowSetForegroundWindow(GetCurrentProcessId());
+    SetForegroundWindow(g_pp.wnd);
+    if (GetForegroundWindow() != g_pp.wnd) {
+        // Windows refused: borrow the foreground thread's input for the call, the usual remedy.
+        HWND fg = GetForegroundWindow();
+        const DWORD ft = fg ? GetWindowThreadProcessId(fg, nullptr) : 0, me = GetCurrentThreadId();
+        if (ft && ft != me && AttachThreadInput(ft, me, TRUE)) {
+            SetForegroundWindow(g_pp.wnd);
+            AttachThreadInput(ft, me, FALSE);
+        }
+    }
+    if (GetForegroundWindow() != g_pp.wnd) {  // Could not take the foreground: stay open and unengaged.
+        g_pp.engaged = false;
+        SetWindowLongPtrW(g_pp.wnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+        return;
+    }
+    if (g_pp.ctl) g_pp.ctl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+}
+
+void PpHide(bool restoreFocus) {
+    if (!g_pp.wnd || !g_pp.shown || g_pp.closing) return;
+    g_pp.closing = true;
+    if (g_pp.engaged) {
+        HWND prev = g_pp.prevFg;
+        const bool mine = GetForegroundWindow() == g_pp.wnd;
+        g_pp.engaged = false;
+        LONG_PTR ex = GetWindowLongPtrW(g_pp.wnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(g_pp.wnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+        if (restoreFocus && mine && prev && IsWindow(prev) && IsWindowVisible(prev) && !IsIconic(prev) && prev != g_hwnd && prev != g_isHwnd)
+            SetForegroundWindow(prev);
+    }
+    g_pp.prevFg = nullptr;
+    if (g_pp.state == PhonePanelState::Open || g_pp.state == PhonePanelState::Opening) g_pp.state = PhonePanelState::Idle;
+    KillTimer(g_pp.wnd, kPpTicketTimer);
+    PpArmAnim(0.0f);
+}
+
+// The window appears: first frame is one pixel tall, then it grows from the island's bottom edge.
+void PpShowNow() {
+    if (g_pp.closing) { g_pp.closing = false; PpArmAnim(1.0f); return; }
+    if (g_pp.shown) return;
+    KillTimer(g_pp.wnd, kPpGraceTimer);
+    PpPlace();
+    g_pp.reveal = 0;
+    g_pp.leaveSince = 0;
+    g_pp.shownTick = PpNow();
+    SetWindowPos(g_pp.wnd, g_isHwnd ? g_isHwnd : HWND_TOPMOST, g_pp.x, g_pp.y, g_pp.w, g_pp.h, SWP_NOACTIVATE);
+    PpApplyReveal();
+    if (g_pp.ctl) {
+        RECT rc{0, 0, g_pp.w, g_pp.h};
+        g_pp.ctl->put_Bounds(rc);
+        g_pp.ctl->put_IsVisible(TRUE);
+        g_pp.ctl->NotifyParentWindowPositionChanged();
+    }
+    ICoreWebView2_3* w3 = nullptr;
+    if (g_pp.wv && SUCCEEDED(g_pp.wv->QueryInterface(IID_ICoreWebView2_3, (void**)&w3)) && w3) { w3->Resume(); w3->Release(); }
+    ShowWindow(g_pp.wnd, SW_SHOWNOACTIVATE);
+    g_pp.shown = true;
+    g_pp.fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, PpForegroundProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    SetTimer(g_pp.wnd, kPpPollTimer, kPpPollMs, nullptr);
+    PpArmAnim(1.0f);
+}
+
+// The ticket and the browser are both ready (in either order): go.
+void PpTryProceed() {
+    if (g_pp.state != PhonePanelState::Opening || !g_pp.haveUrl || !g_pp.ctlReady || !g_pp.wnd) return;
+    if (g_pp.wv) {
+        ICoreWebView2_3* w3 = nullptr;
+        if (SUCCEEDED(g_pp.wv->QueryInterface(IID_ICoreWebView2_3, (void**)&w3)) && w3) { w3->Resume(); w3->Release(); }
+        g_pp.wv->Navigate(g_pp.url.c_str());
+    }
+    if (g_pp.shown && g_pp.ctl) {  // A retry under a panel that is already up: the new browser starts hidden.
+        RECT rc{0, 0, g_pp.w, g_pp.h};
+        g_pp.ctl->put_Bounds(rc);
+        g_pp.ctl->put_IsVisible(TRUE);
+    }
+    g_pp.state = PhonePanelState::Open;
+    PpShowNow();
+}
+
+// ---- public API ----
+void OpenPhonePanel(const wchar_t* view, const wchar_t* pkg) { PpOpen(view, pkg, false); }
+
+void PpOpen(const wchar_t* view, const wchar_t* pkg, bool retry) {
+    g_pp.retried = retry;
+    g_pp.cfg = PpReadSettings();
+    if (!g_pp.cfg.enabled || g_fullscreen || g_hidden || !g_isHwnd) return;
+    if (g_pp.state == PhonePanelState::Opening) return;  // A request is already waiting for its ticket.
+    const bool mirror = view && !wcscmp(view, L"mirror");
+    std::wstring p = pkg ? pkg : L"";
+    if (!mirror || !PpSafeToken(p, 1, 200, true)) p.clear();  // Package names are letters, digits, dots, underscores.
+    if (p.find(L'~') != std::wstring::npos || p.find(L'-') != std::wstring::npos) p.clear();
+    g_pp.view = mirror ? L"mirror" : L"hub";
+    g_pp.pkg = p;
+    g_pp.state = PhonePanelState::Opening;
+    g_pp.haveUrl = false;
+    g_pp.unavailText.clear();
+    g_pp.unavailTick = 0;
+
+    PpEnsureWindow();
+    if (!g_pp.wnd) { PpSetUnavailable(L"Phone panel unavailable: no window"); return; }
+    KillTimer(g_pp.wnd, kPpGraceTimer);
+    if (!g_pp.shown) {
+        HWND fg = GetForegroundWindow();
+        g_pp.prevFg = (fg && fg != g_hwnd && fg != g_isHwnd && fg != g_pp.wnd) ? fg : nullptr;
+    }
+
+    // The request first, so the agent starts its server while the browser starts.
+    g_pp.nonce = PpRandomHex(16);
+    std::wstring body = L"{\"v\":1,\"ts\":" + std::to_wstring(WallMs()) + L",\"nonce\":\"" + g_pp.nonce +
+                        L"\",\"action\":\"panel_open\",\"view\":\"" + g_pp.view + L"\"";
+    if (!g_pp.pkg.empty()) body += L",\"pkg\":\"" + g_pp.pkg + L"\"";
+    body += L"}";
+    const std::wstring dir = XferBase() + L"\\control\\phone";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    const std::wstring file = dir + L"\\" + PpRandomHex(8) + L".json";
+    if (!WriteFileAtomic(file, Utf8(body))) { PpSetUnavailable(L"Phone panel unavailable: cannot write the request"); return; }
+
+    g_pp.waitDeadline = PpNow() + (ULONGLONG)g_pp.cfg.ticketWaitMs;
+    SetTimer(g_pp.wnd, kPpTicketTimer, kPpTicketPollMs, nullptr);
+    PpStartController();
+}
+
+void ClosePhonePanel() {
+    if (!g_pp.wnd) return;
+    if (g_pp.shown) PpHide(true);
+    else if (g_pp.state == PhonePanelState::Opening) {  // Still waiting: give up quietly.
+        KillTimer(g_pp.wnd, kPpTicketTimer);
+        g_pp.state = PhonePanelState::Idle;
+        SetTimer(g_pp.wnd, kPpGraceTimer, (UINT)std::max(1, g_pp.cfg.graceSec) * 1000u, nullptr);
+    }
+}
+
+void TogglePhonePanel(const wchar_t* view, const wchar_t* pkg) {
+    const bool mirror = view && !wcscmp(view, L"mirror");
+    const std::wstring want = mirror ? L"mirror" : L"hub";
+    if (g_pp.wnd && (g_pp.shown || g_pp.state == PhonePanelState::Opening) && !g_pp.closing && g_pp.view == want) {
+        ClosePhonePanel();
+        return;
+    }
+    OpenPhonePanel(view, pkg);
+}
+
+bool PhonePanelVisible() { return g_pp.wnd && (g_pp.shown || g_pp.state == PhonePanelState::Opening); }
+PhonePanelState PhonePanelStatus() { return g_pp.state; }
+ULONGLONG PhonePanelUnavailableTick() { return g_pp.state == PhonePanelState::Unavailable ? g_pp.unavailTick : 0; }
+const wchar_t* PhonePanelUnavailableText() { return g_pp.unavailText.c_str(); }
+
+void PhonePanelShutdown() {
+    if (g_pp.fgHook) { UnhookWinEvent(g_pp.fgHook); g_pp.fgHook = nullptr; }
+    if (g_pp.wnd) {
+        KillTimer(g_pp.wnd, kPpPollTimer);
+        KillTimer(g_pp.wnd, kPpAnimTimer);
+        KillTimer(g_pp.wnd, kPpTicketTimer);
+        KillTimer(g_pp.wnd, kPpGraceTimer);
+        ShowWindow(g_pp.wnd, SW_HIDE);
+    }
+    g_pp.state = PhonePanelState::Idle;
+    g_pp.shown = g_pp.closing = g_pp.engaged = false;
+    PpDestroyWebView();
+    // A creation still in flight calls back once (and closes what it gets): pump until it has, never longer than 2 s.
+    const ULONGLONG until = PpNow() + 2000;
+    while ((g_pp.envPending || g_pp.ctlPending) && PpNow() < until) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Sleep(10);
+    }
+    PpDestroyWindow();
+    if (g_pp.classes) {
+        UnregisterClassW(kPpClass, GetModuleHandleW(nullptr));
+        UnregisterClassW(kPpHostClass, GetModuleHandleW(nullptr));
+        g_pp.classes = false;
+    }
+    if (g_pp.loader && !g_pp.envPending && !g_pp.ctlPending) { FreeLibrary(g_pp.loader); g_pp.loader = nullptr; }
+}
+
+#line 1 "bar/phone.inc"
+// ---- Phone: the island's native Phone page and the collapsed phone indicator (round PH, PH1/PH2) ----
+// The PCTracker agent writes %LOCALAPPDATA%\PCTracker\status\island.json while phone link runs (contract 1,
+// "phone" object). A worker waits on a change notification for that folder (nothing polls) and hands each
+// changed file to the UI thread, the same way transfers.inc does with transfers.tsv.
+// Page: battery and charging, Do-not-disturb switch, unread count, the latest notification line, the call
+// card (Answer/Reject while it rings, End while it is on), and "Open phone".
+// Collapsed: nothing unless there is something: a ringing call owns the pill; unread notifications add a small
+// phone glyph and the count next to the clock (setting phoneIndicator).
+// Actions (contract 3) are small files in %LOCALAPPDATA%\PCTracker\control\phone\ written atomically; the agent
+// allow-lists, validates and deletes them. "Open phone" calls OpenPhonePanel (the island-panel unit's
+// topbar/bar/phonepanel.inc), which writes the panel_open request itself.
+
+void OpenPhonePanel(const wchar_t* view, const wchar_t* pkg);  // topbar/bar/phonepanel.inc / phonepanel.h
+
+// ---- A small JSON reader: only what island.json needs. Depth and size are capped; garbage reads as null. ----
+struct JV {
+    char t = 'n';  // n null, b bool, d number, s string, o object, a array
+    bool b = false;
+    double d = 0;
+    std::string s;
+    std::vector<std::string> keys;  // objects: keys[i] names vals[i]
+    std::vector<JV> vals;           // objects and arrays
+    const JV* Get(const char* key) const {
+        if (t != 'o') return nullptr;
+        for (size_t i = 0; i < keys.size(); i++) if (keys[i] == key) return &vals[i];
+        return nullptr;
+    }
+};
+
+struct JsonReader {
+    const std::string& in;
+    size_t at = 0;
+    bool bad = false;
+    explicit JsonReader(const std::string& s) : in(s) {}
+    void Ws() { while (at < in.size() && (in[at] == ' ' || in[at] == '\t' || in[at] == '\r' || in[at] == '\n')) at++; }
+    static void Utf8Add(std::string& o, unsigned cp) {
+        if (cp < 0x80) o += (char)cp;
+        else if (cp < 0x800) { o += (char)(0xC0 | (cp >> 6)); o += (char)(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) { o += (char)(0xE0 | (cp >> 12)); o += (char)(0x80 | ((cp >> 6) & 0x3F)); o += (char)(0x80 | (cp & 0x3F)); }
+        else { o += (char)(0xF0 | (cp >> 18)); o += (char)(0x80 | ((cp >> 12) & 0x3F)); o += (char)(0x80 | ((cp >> 6) & 0x3F)); o += (char)(0x80 | (cp & 0x3F)); }
+    }
+    bool Hex4(unsigned& v) {
+        if (at + 4 > in.size()) return false;
+        v = 0;
+        for (int i = 0; i < 4; i++) {
+            const char c = in[at + i];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= c - '0';
+            else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
+            else return false;
+        }
+        at += 4;
+        return true;
+    }
+    bool Str(std::string& out) {  // at is on the opening quote
+        out.clear();
+        at++;
+        while (at < in.size()) {
+            const char c = in[at++];
+            if (c == '"') return true;
+            if (out.size() > 4096) { bad = true; return false; }
+            if (c != '\\') { out += c; continue; }
+            if (at >= in.size()) break;
+            const char e = in[at++];
+            switch (e) {
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case 'r': out += '\r'; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
+                case 'u': {
+                    unsigned cp = 0;
+                    if (!Hex4(cp)) { bad = true; return false; }
+                    if (cp >= 0xD800 && cp < 0xDC00 && at + 1 < in.size() && in[at] == '\\' && in[at + 1] == 'u') {
+                        const size_t save = at;
+                        at += 2;
+                        unsigned lo = 0;
+                        if (Hex4(lo) && lo >= 0xDC00 && lo < 0xE000) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        else at = save;
+                    }
+                    Utf8Add(out, cp);
+                    break;
+                }
+                default: out += e; break;  // " \ /
+            }
+        }
+        bad = true;
+        return false;
+    }
+    bool Value(JV& v, int depth) {
+        Ws();
+        if (at >= in.size() || depth > 12) { bad = true; return false; }
+        const char c = in[at];
+        if (c == '{' || c == '[') {
+            const bool obj = c == '{';
+            v.t = obj ? 'o' : 'a';
+            at++;
+            Ws();
+            if (at < in.size() && in[at] == (obj ? '}' : ']')) { at++; return true; }
+            for (;;) {
+                Ws();
+                std::string key;
+                if (obj) {
+                    if (at >= in.size() || in[at] != '"' || !Str(key)) { bad = true; return false; }
+                    Ws();
+                    if (at >= in.size() || in[at] != ':') { bad = true; return false; }
+                    at++;
+                }
+                JV child;
+                if (!Value(child, depth + 1)) return false;
+                if (v.vals.size() >= 256) { bad = true; return false; }
+                if (obj) v.keys.push_back(std::move(key));
+                v.vals.push_back(std::move(child));
+                Ws();
+                if (at < in.size() && in[at] == ',') { at++; continue; }
+                if (at < in.size() && in[at] == (obj ? '}' : ']')) { at++; return true; }
+                bad = true;
+                return false;
+            }
+        }
+        if (c == '"') { v.t = 's'; return Str(v.s); }
+        if (!in.compare(at, 4, "true")) { v.t = 'b'; v.b = true; at += 4; return true; }
+        if (!in.compare(at, 5, "false")) { v.t = 'b'; v.b = false; at += 5; return true; }
+        if (!in.compare(at, 4, "null")) { v.t = 'n'; at += 4; return true; }
+        char* end = nullptr;
+        const double d = strtod(in.c_str() + at, &end);
+        if (end == in.c_str() + at) { bad = true; return false; }
+        v.t = 'd';
+        v.d = d;
+        at = (size_t)(end - in.c_str());
+        return true;
+    }
+};
+
+// ---- What the page shows ----
+enum PhoneCall { PC_Idle, PC_Ringing, PC_Active, PC_Dialing };
+struct PhoneSnap {
+    bool have = false;        // the file has a "phone" object
+    ULONGLONG ts = 0;         // the file's own heartbeat, wall ms
+    bool connected = false, charging = false, dnd = false, mirror = false;
+    int battery = -1;         // 0..100, -1 unknown
+    int unread = 0;
+    std::wstring latestApp, latestTitle;
+    int call = PC_Idle;
+    std::wstring callName;
+};
+
+bool ReadIslandFile(std::string& out) {
+    out.clear();
+    const std::wstring path = XferDir() + L"\\island.json";
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    bool ok = GetFileSizeEx(f, &sz) && sz.QuadPart <= (1 << 20);
+    if (ok) {
+        out.resize((size_t)sz.QuadPart);
+        DWORD n = 0;
+        ok = ReadFile(f, out.empty() ? nullptr : &out[0], (DWORD)out.size(), &n, nullptr) && n == out.size();
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+static bool JBool(const JV* v, bool def = false) { return v && v->t == 'b' ? v->b : def; }
+static std::wstring JText(const JV* v, size_t cap) {
+    if (!v || v->t != 's') return {};
+    std::wstring w = Wide(v->s);
+    if (w.size() > cap) w.resize(cap);
+    for (wchar_t& ch : w) if (ch < 32) ch = L' ';
+    return w;
+}
+
+PhoneSnap ParseIsland(const std::string& data) {
+    PhoneSnap s;
+    if (data.empty()) return s;
+    JsonReader r(data);
+    JV root;
+    if (!r.Value(root, 0) || r.bad || root.t != 'o') return s;
+    const JV* v = root.Get("v");
+    if (v && v->t == 'd' && v->d >= 2) return s;  // A format this bar does not know: show nothing.
+    const JV* ts = root.Get("ts");
+    if (ts && ts->t == 'd' && ts->d > 0) s.ts = (ULONGLONG)ts->d;
+    const JV* ph = root.Get("phone");
+    if (!ph || ph->t != 'o') return s;  // Absent: no phone data.
+    s.have = true;
+    s.connected = JBool(ph->Get("connected"));
+    const JV* bat = ph->Get("battery");
+    s.battery = bat && bat->t == 'd' ? std::clamp((int)bat->d, 0, 100) : -1;
+    s.charging = JBool(ph->Get("charging"));
+    s.dnd = JBool(ph->Get("dnd"));
+    s.mirror = JBool(ph->Get("mirror"));
+    const JV* un = ph->Get("unread");
+    s.unread = un && un->t == 'd' ? std::clamp((int)un->d, 0, 999) : 0;
+    if (const JV* l = ph->Get("latest")) {
+        s.latestApp = JText(l->Get("app"), 40);
+        s.latestTitle = JText(l->Get("title"), 80);
+    }
+    if (const JV* c = ph->Get("call")) {
+        const JV* st = c->Get("state");
+        if (st && st->t == 's') {
+            s.call = st->s == "ringing" ? PC_Ringing : st->s == "active" ? PC_Active : st->s == "dialing" ? PC_Dialing : PC_Idle;
+        }
+        s.callName = JText(c->Get("name"), 60);
+    }
+    return s;
+}
+
+// ---- Actions (contract 3): control\phone\<random>.json = {"v":1,"ts":ms,"nonce":hex,"action":...} ----
+bool PhoneRandomHex(char* out, int bytes) {
+    typedef BOOLEAN(WINAPI * RandFn)(PVOID, ULONG);
+    static RandFn fn = (RandFn)GetProcAddress(GetModuleHandleW(L"advapi32.dll"), "SystemFunction036");  // RtlGenRandom
+    unsigned char b[32] = {};
+    if (!fn || bytes > 32 || !fn(b, (ULONG)bytes)) return false;
+    for (int i = 0; i < bytes; i++) sprintf_s(out + i * 2, 3, "%02x", b[i]);
+    return true;
+}
+
+// `extra` is already-valid JSON members without the braces, e.g. "\"on\": true", or empty.
+bool PhoneAction(const char* action, const std::string& extra = {}) {
+    char nonce[33] = {};
+    if (!PhoneRandomHex(nonce, 16)) return false;  // Never a guessable nonce.
+    const std::wstring dir = XferBase() + L"\\control\\phone";
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    std::string json = "{\"v\": 1, \"ts\": " + std::to_string(WallMs()) + ", \"nonce\": \"" + nonce + "\", \"action\": \"" + action + "\"";
+    if (!extra.empty()) json += ", " + extra;
+    json += "}";
+    return WriteFileAtomic(dir + L"\\" + Wide(nonce) + L".json", json);
+}
+
+HANDLE g_phStop = nullptr;
+DWORD WINAPI PhoneThread(void*);
+
+// A phone glyph: a rounded body and a home bar. cx, cy is its centre in DIP; k scales it (1 = 8x13).
+void DrawPhoneGlyph(const Pg& p, float cx, float cy, D2D1_COLOR_F col, float k = 1.0f, float a = 1.0f) {
+    p.Outline(cx - 4 * k, cy - 6.5f * k, cx + 4 * k, cy + 6.5f * k, 2.2f * k, 1.4f, col, a);
+    p.Line(cx - 1.4f * k, cy + 4.2f * k, cx + 1.4f * k, cy + 4.2f * k, 1.2f, col, a);
+}
+
+constexpr float kPhoneRingPillW = 250.0f;
+constexpr ULONGLONG kPhoneSentMs = 2500;  // A pressed button waits this long for the agent's answer to show.
+
+class PhoneModule : public PageBase {
+public:
+    const wchar_t* Id() const override { return L"page-phone"; }
+    int DashboardOrder() const override { return 15; }
+    bool HasDashboard() const override { return live_ && g_settings.phonePage; }
+    // A ringing call beats media (10) and shows in a pill; unread notifications only add a glyph beside the clock.
+    int PillPriority() const override {
+        if (!live_) return 0;
+        if (snap_.call == PC_Ringing) return 70;
+        return g_settings.phoneIndicator && snap_.unread > 0 ? 8 : 0;
+    }
+    Size2 Measure(View v) override {
+        if (v != View::Pill) return {kPageW, kPageH};
+        if (snap_.call == PC_Ringing) return {kPhoneRingPillW, kNotchH};
+        const float size = g_settings.dateAbove ? g_text.DefaultSize() * 0.85f : 0.0f;
+        const float clockW = ToDip(StableWidth(ClockText(), size)) + 2 * kPillPadX + AlertsDotsReserve();
+        return {clockW + IndicatorW(), kNotchH};
+    }
+
+    void Start(Services& s) override {
+        sv_ = &s;
+        g_phStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        thread_ = CreateThread(nullptr, 0, PhoneThread, nullptr, 0, nullptr);
+    }
+    void Stop() override {
+        if (sv_) sv_->KillTimer(this);
+        if (g_phStop) SetEvent(g_phStop);
+        if (thread_) {
+            WaitForSingleObject(thread_, 3000);
+            CloseHandle(thread_);
+            thread_ = nullptr;
+        }
+        if (g_phStop) CloseHandle(g_phStop);
+        g_phStop = nullptr;
+    }
+    void OnSettings(const Settings&) override { Update(); }
+
+    // UI thread: a changed island.json from the worker.
+    void Apply(PhoneSnap snap) {
+        const bool wasRinging = live_ && snap_.call == PC_Ringing;
+        snap_ = std::move(snap);
+        if (pendingDnd_ && snap_.dnd == dndWant_) pendingDnd_ = false;
+        Update();
+        if (live_ && snap_.call == PC_Ringing && !wasRinging) RingOpen();
+    }
+
+    bool OnPointer(const PointerEvent& e, View v) override {
+        if (v == View::Dashboard) return PageBase::OnPointer(e, v);
+        if (!e.left) return false;
+        if (e.kind == PointerEvent::Leave) { down_ = 0; return false; }
+        const float x = e.pt.x / Scale();
+        const float w = Measure(View::Pill).w;
+        const bool onPhone = snap_.call == PC_Ringing || (IndicatorW() > 0 && x >= w - IndicatorW());
+        if (e.kind == PointerEvent::Down) { down_ = onPhone ? 2 : 1; return true; }
+        if (e.kind == PointerEvent::Up && down_) {
+            const int was = down_;
+            down_ = 0;
+            if (was == 2 && onPhone && sv_) sv_->Expand(this, 6000);
+            else if (was == 1 && !onPhone) IslandOpenCalendar();
+        }
+        return true;
+    }
+
+    void Draw(const DrawCtx& c) override {
+        if (!live_) return;
+        if (c.view == View::Pill) DrawPill(c);
+        else DrawPage(c);
+    }
+
+protected:
+    void Click(int id) override {
+        const ULONGLONG now = GetTickCount64();
+        if (now < lastAct_ + 400) return;  // Not a double press.
+        lastAct_ = now;
+        switch (id) {
+            case 1:  // Do not disturb
+                if (!snap_.connected) return;
+                dndWant_ = !snap_.dnd;
+                if (PhoneAction("dnd", std::string("\"on\": ") + (dndWant_ ? "true" : "false"))) {
+                    pendingDnd_ = true;
+                    dndAt_ = now;
+                }
+                break;
+            case 2: OpenPhonePanel(L"hub", nullptr); break;
+            case 3: if (PhoneAction("call_answer")) callSent_ = now; break;
+            case 4: if (PhoneAction("call_reject")) callSent_ = now; break;
+            case 5: if (PhoneAction("call_end")) callSent_ = now; break;
+        }
+        if (sv_) sv_->Invalidate();
+        if (sv_) sv_->SetTimer(this, 1000, [this] { Update(); });  // Lets the pending states lapse.
+    }
+
+private:
+    bool DndShown() const { return pendingDnd_ && GetTickCount64() < dndAt_ + 4000 ? dndWant_ : snap_.dnd; }
+    bool CallPending() const { return GetTickCount64() < callSent_ + kPhoneSentMs; }
+
+    // Width of the indicator beside the clock (DIP, 0 when it does not show).
+    float IndicatorW() const {
+        if (!live_ || snap_.call == PC_Ringing || !g_settings.phoneIndicator || snap_.unread <= 0) return 0;
+        return 12.0f + 8.0f + 4.0f + TextWidth(std::to_wstring(snap_.unread), 12, 600) + 2.0f;
+    }
+
+    void DrawPill(const DrawCtx& c) {
+        Pg p(c);
+        const float h = (c.rect.bottom - c.rect.top) / c.scale;
+        if (snap_.call == PC_Ringing) {
+            const float w = (c.rect.right - c.rect.left) / c.scale;
+            DrawPhoneGlyph(p, 20.0f, h / 2, kXferGreen, 1.0f);
+            const std::wstring right = Loc(L"phone.ringing");
+            const float rw = TextWidth(right, 12, 600) + 2.0f;
+            const std::wstring who = snap_.callName.empty() ? std::wstring(Loc(L"phone.title")) : snap_.callName;
+            p.Text(who, 36, 0, w - 14 - rw - 8, h, 13, kFg, TF_Ellipsis, 600);
+            p.Text(right, w - 14 - rw, 0, w - 12, h, 12, kXferGreen, TF_Right, 600);
+            return;
+        }
+        const float iw = IndicatorW();
+        DrawCtx left = c;
+        left.rect.right -= iw * c.scale;
+        const float size = g_settings.dateAbove ? g_text.DefaultSize() * 0.85f : 0.0f;
+        DrawCentredText(left, ClockText(), left.rect, size);
+        if (iw > 0) {
+            const float w = (c.rect.right - c.rect.left) / c.scale;
+            const float x0 = w - iw;
+            DrawPhoneGlyph(p, x0 + 6.0f, h / 2, kFg, 0.85f, 0.9f);
+            p.Text(std::to_wstring(snap_.unread), x0 + 20.0f, 0, w - 4, h, 12, kFg, 0, 600);
+        }
+    }
+
+    // A pill-shaped button; returns nothing, registers its hit rect unless disabled.
+    void Button(const Pg& p, float l, float t, float r, float b, int id, const std::wstring& label, D2D1_COLOR_F base, bool enabled, D2D1_COLOR_F ink) {
+        const bool hot = enabled && hover_ == id;
+        const float a = enabled ? 1.0f : 0.4f;
+        p.Fill(l, t, r, b, (b - t) / 2, hot ? kTileRaised : base, a);
+        p.Text(label, l + 8, t, r - 8, b, 12.5f, ink, TF_Center | TF_Ellipsis, 600);
+        if (enabled) Hit(l, t, r, b, id);
+    }
+
+    void DrawPage(const DrawCtx& c) {
+        Pg p(c);
+        hits_.clear();
+        const float left = 20.0f, right = kPageW - 24.0f;
+        const bool conn = snap_.connected;
+        p.Text(Loc(L"phone.title"), left, 12, 140, 32, 13.5f, kFg, TF_Ellipsis, 600);
+        // Header, right: battery (with a bolt while charging), or that the phone is not connected.
+        if (conn && snap_.battery >= 0) {
+            wchar_t line[16];
+            swprintf_s(line, L"%d%%", snap_.battery);
+            const float tw = TextWidth(line, 12, 600) + 2.0f;
+            const bool low = !snap_.charging && snap_.battery <= 20;
+            const IconId icon = snap_.charging ? I_bolt : snap_.battery >= 90 ? I_batfull : snap_.battery >= 60 ? I_bathigh : snap_.battery >= 35 ? I_batmed : snap_.battery >= 15 ? I_batlow : I_batwarn;
+            p.Col(low ? kRed : kFg);
+            g_icons.Draw(c.rt, c.brush, icon, p.X(right - tw - 10), p.Y(22), 14.0f * c.scale);
+            p.Text(line, right - tw, 12, right, 32, 12, low ? kRed : kMuted, TF_Right, 600);
+        } else {
+            p.Text(conn ? Loc(L"phone.connected") : Loc(L"phone.notconnected"), 150, 12, right, 32, 12, kMuted, TF_Right | TF_Ellipsis, 600);
+        }
+
+        // Card: the call while there is one, else the latest notification.
+        const float ct = 42.0f, cb = 106.0f;
+        p.Fill(left - 8, ct, right, cb, 10, kTile);
+        const float tx = left + 4;
+        const bool ringing = snap_.call == PC_Ringing, onCall = snap_.call == PC_Active || snap_.call == PC_Dialing;
+        if (ringing || onCall) {
+            const bool en = !CallPending();
+            const std::wstring who = snap_.callName.empty() ? std::wstring(Loc(L"phone.title")) : snap_.callName;
+            DrawPhoneGlyph(p, tx + 6, ct + 21, ringing ? kXferGreen : kFg, 0.9f);
+            p.Text(ringing ? Loc(L"phone.ringing") : snap_.call == PC_Dialing ? Loc(L"phone.dialing") : Loc(L"phone.active"),
+                   tx + 22, ct + 8, right - 12, ct + 26, 11, ringing ? kXferGreen : kMuted, TF_Ellipsis, 600);
+            if (ringing) {
+                const float by = ct + 20, bb = cb - 12;
+                const float aw = 76, gap = 6;
+                Button(p, right - 10 - aw, by, right - 10, bb, 3, Loc(L"phone.answer"), kXferGreen, en, kInk);
+                Button(p, right - 10 - 2 * aw - gap, by, right - 10 - aw - gap, bb, 4, Loc(L"phone.reject"), kRed, en, kInk);
+                p.Text(who, tx, ct + 28, right - 10 - 2 * aw - gap - 8, cb - 8, 15, kFg, TF_Ellipsis, 600);
+            } else {
+                const float aw = 84;
+                Button(p, right - 10 - aw, ct + 20, right - 10, cb - 12, 5, Loc(L"phone.end"), kRed, en, kInk);
+                p.Text(who, tx, ct + 28, right - 10 - aw - 8, cb - 8, 15, kFg, TF_Ellipsis, 600);
+            }
+        } else if (snap_.unread > 0 || !snap_.latestTitle.empty()) {
+            p.Text(snap_.latestApp, tx, ct + 8, right - 100, ct + 26, 11, kMuted, TF_Ellipsis, 600);
+            if (snap_.unread > 0) {
+                p.Text(std::to_wstring(snap_.unread) + L" " + Loc(L"phone.unread"), right - 100, ct + 8, right - 10, ct + 26, 11, kMuted, TF_Right, 600);
+            }
+            p.Text(snap_.latestTitle, tx, ct + 28, right - 10, cb - 8, 15, kFg, TF_Ellipsis | TF_Wrap, 600);
+        } else {
+            p.Text(Loc(L"phone.nonew"), tx, ct, right - 10, cb, 13, kMuted, TF_Ellipsis);
+        }
+
+        // Bottom row: Do not disturb (a switch) and Open phone.
+        const float rt = 118.0f, rb = 150.0f, dndR = 196.0f;
+        const bool dnd = DndShown();
+        const bool dndEn = conn;
+        const bool dhot = dndEn && hover_ == 1;
+        p.Fill(left - 8, rt, dndR, rb, 16, dhot ? kTileRaised : kTileHover, dndEn ? 1.0f : 0.4f);
+        p.Text(Loc(L"phone.dnd"), left + 6, rt, dndR - 48, rb, 12.5f, kFg, TF_Ellipsis, 600);
+        const float sx = dndR - 12 - 30, sy = (rt + rb) / 2;
+        p.Fill(sx, sy - 8, sx + 30, sy + 8, 8, dnd ? kAccent : kTileRaised, dndEn ? 1.0f : 0.4f);
+        p.Dot(dnd ? sx + 22 : sx + 8, sy, 6, dnd ? kInk : kMuted, dndEn ? 1.0f : 0.4f);
+        if (dndEn) Hit(left - 8, rt, dndR, rb, 1);
+        const float oL = dndR + 12;
+        const bool ohot = hover_ == 2;
+        p.Fill(oL, rt, right, rb, 16, ohot ? kTileRaised : kTileHover);
+        p.Text(Loc(L"phone.open"), oL + 8, rt, right - 8, rb, 12.5f, kFg, TF_Center | TF_Ellipsis, 600);
+        Hit(oL, rt, right, rb, 2);
+    }
+
+    void RingOpen() {
+        if (g_settings.phoneRingExpand && g_settings.phonePage && sv_) sv_->Expand(this, 12000);
+    }
+
+    // Recomputes what shows: fresh data, the page, the pill. Cheap: runs on a change and every 15 s while live.
+    void Update() {
+        const ULONGLONG now = WallMs();
+        const ULONGLONG stale = (ULONGLONG)g_settings.phoneStaleSecs * 1000ULL;
+        const bool fresh = snap_.have && snap_.ts && now < snap_.ts + stale && now + 600000ULL > snap_.ts;
+        const bool wasLive = live_;
+        const int wasPill = PillPriority(), wasUnread = shownUnread_, wasCall = shownCall_;
+        const bool wasPage = HasDashboard();
+        live_ = fresh;
+        shownUnread_ = live_ ? snap_.unread : 0;
+        shownCall_ = live_ ? snap_.call : PC_Idle;
+        if (!sv_) return;
+        const bool pending = (pendingDnd_ && GetTickCount64() < dndAt_ + 4000) || CallPending();
+        if (live_) sv_->SetTimer(this, pending ? 1000 : 15000, [this] { Update(); });  // Staleness; pending states lapsing.
+        else sv_->KillTimer(this);
+        if (live_ != wasLive || PillPriority() != wasPill || HasDashboard() != wasPage || shownUnread_ != wasUnread || shownCall_ != wasCall) sv_->Refresh();
+        else if (live_) sv_->Invalidate();
+    }
+
+    HANDLE thread_ = nullptr;
+    PhoneSnap snap_;
+    bool live_ = false;
+    int shownUnread_ = 0, shownCall_ = PC_Idle;
+    bool pendingDnd_ = false, dndWant_ = false;
+    ULONGLONG dndAt_ = 0, callSent_ = 0, lastAct_ = 0;
+    // down_ (PageBase): on the pill, 1 is a press on the clock part, 2 on the phone part.
+};
+
+PhoneModule g_phoneModule;
+IModule* PhoneModuleInstance() { return &g_phoneModule; }
+
+// Contract 6: status\phone_open.json {v, ts, view, pkg?} asks the bar to open its panel (hotkey, tray, Start's Mirror /
+// app tiles / Reply). Read once and deleted; a request older than 30 s is dropped; then the panel runs its own nonce handshake.
+void PhoneCheckOpenRequest() {
+    const std::wstring path = XferDir() + L"\\phone_open.json";
+    std::string txt;
+    if (!PpReadSmall(path, txt)) return;
+    DeleteFileW(path.c_str());
+    std::string ts, view, pkg;
+    if (!PpJsonField(txt, "ts", ts)) return;
+    ULONGLONG t = (ULONGLONG)_strtoui64(ts.c_str(), nullptr, 10);
+    if (t && t < 100000000000ULL) t *= 1000;  // Seconds, not milliseconds.
+    const ULONGLONG now = WallMs();
+    if (!t || t + 30000 < now || t > now + 30000) return;
+    PpJsonField(txt, "view", view);
+    PpJsonField(txt, "pkg", pkg);
+    const std::wstring v = view == "mirror" ? L"mirror" : L"hub", p = Wide(pkg);  // PpOpen validates the package name.
+    g_services.Post([v, p] { OpenPhonePanel(v.c_str(), p.empty() ? nullptr : p.c_str()); });
+}
+
+// Worker: re-reads island.json whenever the status folder changes and hands changed contents to the UI thread.
+// Until the folder exists (no PCTracker yet) it looks again every 30 s.
+DWORD WINAPI PhoneThread(void*) {
+    std::string last = "";  // Never equal to a real read, so the first one always posts.
+    auto readAndPost = [&] {
+        std::string data;
+        PhoneCheckOpenRequest();
+        ReadIslandFile(data);  // A missing file reads as empty: no phone data.
+        if (data == last) return;
+        last = data;
+        PhoneSnap snap = ParseIsland(data);
+        g_services.Post([snap = std::move(snap)]() mutable { g_phoneModule.Apply(std::move(snap)); });
+    };
+    for (;;) {
+        HANDLE watch = FindFirstChangeNotificationW(XferDir().c_str(), FALSE,
+                                                    FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
+        if (watch == INVALID_HANDLE_VALUE) {
+            if (WaitForSingleObject(g_phStop, 30000) == WAIT_OBJECT_0) return 0;
+            continue;
+        }
+        readAndPost();
+        HANDLE h[2] = {g_phStop, watch};
+        bool stop = false, lost = false;
+        while (!stop && !lost) {
+            const DWORD w = WaitForMultipleObjects(2, h, FALSE, INFINITE);
+            if (w == WAIT_OBJECT_0 || w == WAIT_FAILED) stop = true;
+            else {
+                // os.replace is a delete plus a rename: let it land before reading.
+                if (WaitForSingleObject(g_phStop, 30) == WAIT_OBJECT_0) stop = true;
                 else {
                     readAndPost();
                     lost = !FindNextChangeNotification(watch);  // The folder was deleted: watch it again.
@@ -10602,6 +11701,7 @@ DWORD WINAPI BarThread(void*) {
     }
 
     g_clock.Stop();
+    PhonePanelShutdown();  // Closes WebView2 before the DLL can unload.
     if (g_foregroundHook) UnhookWinEvent(g_foregroundHook);
     if (g_titleHook) UnhookWinEvent(g_titleHook);
     if (g_netNotify) CancelMibChangeNotify2(g_netNotify);

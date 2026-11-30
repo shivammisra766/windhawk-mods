@@ -178,62 +178,7 @@ For contrast, the old mod is a render loop that polls battery every 15 s (old 22
 
 ## 5. Weather page
 
-**Old lines:** fetch and parse 6807-6999; `HttpGetEx` 6698-6759 (use its logic; not `HttpGet` 6641-6681, which has no timeouts or status); `PercentEncodeUtf8` 6765-6805; code map 11608-11631; page 13679-13869; wind arrows 13391-13401; icons 13409-13534; metric glyphs 13545-13677.
-
-**API (Measured):**
-
-| Request | Result |
-|---|---|
-| `https://wttr.in/London?format=j1` | 200, 39,310 bytes, 1.3 s |
-| `https://wttr.in/London?format=j2` | 200, 2,981 bytes, with `current_condition`, `temp_F`, `FeelsLikeF`, `humidity`, `windspeedMiles`, `winddir16Point`, `weatherCode`, `nearest_area`, `areaName` |
-| `https://wttr.in/Qqqzzzxyxy12?format=j1` | **HTTP 500**, plain text "location not found: ..." |
-
-**Use `format=j2`.** It is 13 times smaller. London returned `areaName` "Strand", so show the configured city name when set, as old 6956-6957 does.
-
-**Client:** WinINet, already linked, see finding 5. `InternetOpenW`, `InternetOpenUrlW` with `INTERNET_FLAG_SECURE | INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI`, then `HttpQueryInfoW(HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER)`. Set connect, send and receive timeouts to about 10 s. WinINet's DNS stage may ignore timeouts (Not tested), which is one more reason for a worker thread.
-
-**Threading:** one short-lived `CreateThread` per fetch. It parses into a heap struct and `PostMessage`s `WM_APP+n` with the pointer to the bar thread, which adopts it and repaints. Guard against a second fetch with a flag. If the window has gone, free the struct. Exit needs no join: `Wh_ModUninit` ends with `ExitProcess(0)` (old 24015). Close the handle right after creating.
-
-**When to fetch (the rule that spends nothing):**
-- Only in `OnPageShown(Weather)`, if the last success is over 15 minutes old (old 6980), or none.
-- While the page stays open: a single one-shot `SetTimer` for the next due time. Killed on hide.
-- Failure backoff: 60 s, 2 min, 5 min, 15 min (old 6974-6986). Reset on city change (old 6993-6996) and on `WM_REFRESH_NET` when connected. This matters: wttr.in is a community service and rate limiting is among the failures.
-- On resume from sleep (old 21962-21971): mark stale only. Do not zero the timestamp as the old code does; that blanks the page via the 1-hour check at old 15118.
-
-**Persistence:** last good reading in `<shelfRoot>\..\weather.txt` as `key=value`, so the page shows data instantly rather than `--` for over a second. Show readings up to 1 hour old normally (old 15118). Past that, show them dimmed with their age, rather than "Locating...".
-
-**Settings:** city text, Fahrenheit on. These are not theme options. The source has no settings block yet, and `WhTool_ModSettingsChanged` is empty (bar 1705). Either add a `==WindhawkModSettings==` block with `Wh_GetStringSetting`, or use constants `kWeatherCity`, `kFahrenheit`. Constants are simpler and match "fixed", but changing the city means a rebuild. Recommend the settings block, since the city is data. Changing it must wake a fetch.
-
-**Parsing:** port old 6854-6929 with the string-find approach; a JSON parser is not worth it here.
-- `"temp_F":` has key length 9, which the code hardcodes at old 6895. Fine for C or F, but keep the two equal if another key is added.
-- `areaName` is unescaped, so non-ASCII names work via UTF-8 decode; JSON `\u` escapes would show raw. Only used without a city override.
-
-**Layout:**
-- Hero: x 26-188. City 11 regular at 0.55 (y 26-44).
-- Icon 44 px centred at (x+22, y 82). Temperature 42 bold at x+52, box ±32.
-- Description 120-162, wrapping. Size tiers by length: over 58 chars 9.8, over 44 10.5, over 32 11.5, over 22 12.5, else 13.5 (old 13743-13747).
-- Divider at x 200, inset 34 from top and bottom, 1 px.
-- Metric cards: x 214 to right-22, height 40, gap 7, stack centred, radius 10. Glyph 14 at (left+17, top+14). Label 11 at top+4..+20; value 13.5 at top+19..bottom-3. Text starts at left+30.
-- Cards: Wind `"12 mph ↘"`, Feels Like `"45°"`, Humidity `"90%"`.
-
-**Port effort:**
-- Parse and encode are portable as is, once `HttpGet` is swapped.
-- `WeatherVisualFromCode` and `WindDirToArrow`: copy as is.
-- Icons and glyphs: mechanical. D2D ellipse, line and rounded-rect map to GDI+, about 130 lines total. The bolt and droplet geometry (old 13433-13452, 13655-13673) map to `GraphicsPath`.
-- Better option: build icon outlines once into cached `GraphicsPath`s, as `PartPath` does (bar 347-354). Only glyphs 0, 1, 2 (wind, thermometer, droplet) and 3-8 (hardware) are needed. Drop 9 (gauge).
-- Check the arrows ↓↙←↖↑↗→↘ render in Segoe UI through GDI+ (Not tested).
-
-**Must keep:**
-- Commit only if a real reading parsed: `code != 0 || !desc.empty()` (old 6938). Otherwise wttr.in error pages become a confident "0 degrees" (comment at old 6931-6935). With a 500 now visible, require status 200 as well.
-- Keep previous data on failure.
-- Percent-encode the city as UTF-8, and pass through an already encoded value (old 6770-6779). The check is strict `%XX`.
-- Trim trailing spaces in the description: the API really returns `"Clear "` (Measured; old 6920).
-- Wind arrows show flow direction, not bearing: wind from NE points SW (comment at old 13386-13390).
-- Wind unit must follow the same setting as temperature (old 6926, 13816).
-- Settings read under lock (old 6815-6818): moot if the worker receives a copy of city and unit at start. Do that.
-- The 3-second start delay (old 6809) is not needed because nothing fetches at startup.
-
----
+Removed in round PH (the page no longer exists).
 
 ## 6. Hardware monitor page
 
@@ -305,39 +250,7 @@ Fraction 0.90 or over is red; 0.75 or over is amber; else accent. Applied to bot
 
 ## 7. Focus timer page
 
-**Old lines:** state changes 10800-10840; expiry 22929-22938; menu 11236-11244, 11525-11539; activity drawing 19417-19505; once-per-second repaint 23495-23509. Activity gating 20909-20912.
-
-**State:** `active, running, isBreak, totalSeconds, endsAt, remainingAtPause, justFinished, finishedExpiresAt`. Plain globals on the bar thread; the old mutex is not needed.
-
-**Time source:** `GetTickCount64`, which counts through sleep. The old `steady_clock` (old 1759-1763) has the same intent. Compute remaining from `endsAt` every time, and never count ticks.
-
-**Threading and refresh:** bar thread only.
-- Running and visible (page or pill): a timer aligned to the next displayed second, one paint each. Key repaint to the displayed value as old 23495-23509 does, to avoid drift and double paints.
-- Running and not visible: **one one-shot `SetTimer` for `endsAt`**, no 1 Hz.
-- Paused or stopped: no timer.
-- On `WM_POWERBROADCAST` resume (bar 1514): re-evaluate. An overdue timer finishes at once.
-
-**Layout (new, since the old mod has no page):**
-- Centre-left: ring, radius 44, stroke 5. Track `kCardHover`. Progress sweeps clockwise from 12 o'clock (old 19450-19451). Use `DrawArc`; there is no need for the polyline in old 19452-19462.
-- Inside the ring: `m:ss`, 13.5 semibold (old 19496-19498, using `ceil`). Over an hour: 50 min is the longest preset, so `%d:%02d` is fine.
-- Right column: label "Focus Timer", "Break Timer", "Focus Complete", "Break Complete" (old 19488-19490).
-- Idle state: three chips, 25 min, 50 min, 5 min break (values from old 11526-11532).
-- Active: two buttons, Pause/Resume and Stop.
-- Ring colours from old 19465-19470: focus orange (255,148,0), break green (48,212,97), finished red (255,59,46). These are status colours, so they survive the fixed look. Paused uses `kMuted` or the old two-bar glyph (old 19474-19484).
-
-**Collapsed pill:** while `active` or `justFinished`, the island spec should show the compact form, 260x54 (old 20830-20833), per old 19417-19505. Its guard, `height < 24 || width < 140` (old 19418), protects against drawing during morph.
-
-**Interactions:** click chips and buttons, using `g_hits` (bar 135) or a page-local equivalent. Keep a menu out: `TrackPopupMenu` on a `WS_EX_NOACTIVATE` window has foreground issues, as the old code's workaround at 11215-11217 shows.
-
-**Persistence:** none in the old code. Timers die with the process. Keep it that way unless asked.
-
-**Must keep:**
-- Pause stores remaining, clamped to 0 or more, and resume recomputes `endsAt` (old 10821-10826).
-- `totalSeconds` guard against divide by zero (old 19424).
-- Finished state lasts 6 s (old 22933), then clears.
-- No sound in the old code. Decide whether a finish needs one: `MessageBeep` adds no dependency. If the pill is collapsed and the user is away, 6 s of red is easy to miss.
-
----
+Removed in round PH (the page no longer exists).
 
 ## 8. Shelf (the file tray)
 

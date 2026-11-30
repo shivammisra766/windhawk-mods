@@ -3,6 +3,7 @@
 // events, one timer per minute for the clock, and display frames (vsync) only while something moves.
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <ole2.h>
@@ -58,12 +59,14 @@
 #include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
+#include <WebView2.h>  // Vendored in topbar	hird-party\webview2\include (BSD-3-Clause), for bar\phonepanel.inc
 
 // From iphlpapi. Windhawk includes windows.h first, which rules out winsock2.h,
 // so these two are declared directly.
 extern "C" DWORD WINAPI NotifyIpInterfaceChange(USHORT family, void* callback, void* context,
                                                 BOOLEAN initialNotification, HANDLE* handle);
 extern "C" DWORD WINAPI CancelMibChangeNotify2(HANDLE handle);
+extern "C" BOOLEAN WINAPI SystemFunction036(PVOID buffer, ULONG length);  // RtlGenRandom, advapi32
 
 
 namespace {

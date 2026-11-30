@@ -37,12 +37,11 @@ ULONGLONG WallMs() {
 }
 
 const std::wstring& XferBase() {
-    static std::wstring dir;
-    if (dir.empty()) {
+    static const std::wstring dir = [] {  // magic static: PhoneThread and XferThread both call this
         wchar_t buf[MAX_PATH] = {};
         GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-        dir = std::wstring(buf) + L"\\PCTracker";
-    }
+        return std::wstring(buf) + L"\\PCTracker";
+    }();
     return dir;
 }
 std::wstring XferDir() { return XferBase() + L"\\status"; }

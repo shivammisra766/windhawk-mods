@@ -14,8 +14,10 @@ struct Settings {
     int monitor = 0;          // 0 primary, -1 follow the pointer (island only), n: the nth monitor
     bool mediaAutoExpand = true;
     std::wstring mediaBlocklist;  // comma separated, lowercased and trimmed by the media module
-    std::wstring weatherCity; // empty: wttr.in guesses from the address
-    bool fahrenheit = true;
+    bool phonePage = true;         // the island's Phone page
+    bool phoneIndicator = true;    // collapsed island: phone glyph and count next to the clock while there is unread
+    bool phoneRingExpand = true;   // open the island on the Phone page when a call rings
+    int phoneStaleSecs = 120;      // island.json older than this: the agent is not running, show nothing
 };
 
 Settings g_settings;
@@ -39,8 +41,11 @@ Settings LoadSettings() {
     s.dateAbove = Wh_GetIntSetting(L"dateAbove") != 0;
     s.mediaAutoExpand = Wh_GetIntSetting(L"mediaAutoExpand") != 0;
     if (PCWSTR v = Wh_GetStringSetting(L"mediaExpandBlocklist")) { s.mediaBlocklist = v; Wh_FreeStringSetting(v); }
-    if (PCWSTR v = Wh_GetStringSetting(L"weatherCity")) { s.weatherCity = v; Wh_FreeStringSetting(v); }
-    s.fahrenheit = Wh_GetIntSetting(L"fahrenheit") != 0;
+    s.phonePage = Wh_GetIntSetting(L"phonePage") != 0;
+    s.phoneIndicator = Wh_GetIntSetting(L"phoneIndicator") != 0;
+    s.phoneRingExpand = Wh_GetIntSetting(L"phoneRingExpand") != 0;
+    const int stale = Wh_GetIntSetting(L"phoneStaleSeconds");
+    s.phoneStaleSecs = stale >= 30 && stale <= 3600 ? stale : 120;
     const int scale = Wh_GetIntSetting(L"fontScale");
     s.fontScale = scale >= 50 && scale <= 200 ? scale : 100;
     g_uiLang.clear();
