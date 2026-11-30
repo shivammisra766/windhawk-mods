@@ -13,7 +13,7 @@
 // @description:ko-KR macOS처럼 마우스를 올리면 작업 표시줄 아이콘이 애니메이션됩니다
 // @description:pt-BR Anima os ícones da barra de tarefas ao passar o mouse, como no macOS
 // @description:it-IT Anima le icone della barra delle applicazioni al passaggio del mouse, come su macOS
-// @version           1.9.7-seelenwave
+// @version           1.9.8-seelenwave
 // @author            Ph0en1x-dev
 // @github            https://github.com/Ph0en1x-dev
 // @include           explorer.exe
@@ -458,6 +458,35 @@ static winrt::Windows::UI::Xaml::Input::PointerEventHandler g_popHandler{nullptr
 // Windows.UI.Xaml.dll reading the delegate vtable of the old DLL).
 static winrt::Windows::Foundation::IInspectable g_popHandlerBoxed{nullptr};
 
+// 1.9.8 (Holo Start, 2026-11-30): Windows' own Start is disabled on this PC; the Start button opens Holo Start
+// (D:\apps\HoloStart) by posting the registered message HoloStart.Toggle to its main window. No-op if it isn't running.
+static bool IsHoloStartButton(FrameworkElement const& el) {
+    try {
+        winrt::Windows::UI::Xaml::DependencyObject cur = el;
+        for (int i = 0; i < 4 && cur; i++) {
+            auto fe = cur.try_as<FrameworkElement>();
+            if (fe) {
+                std::wstring aid(AutomationProperties::GetAutomationId(fe));
+                std::wstring nm(fe.Name());
+                if (_wcsicmp(aid.c_str(), L"StartButton") == 0 || _wcsicmp(nm.c_str(), L"StartButton") == 0) return true;
+            }
+            cur = VisualTreeHelper::GetParent(cur);
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+static void HoloStartToggle() {
+    static UINT msg = RegisterWindowMessageW(L"HoloStart.Toggle");
+    HWND h = FindWindowW(L"HoloStart.Main", nullptr);
+    if (!h || !msg) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid) AllowSetForegroundWindow(pid);
+    PostMessageW(h, msg, 0, 0);
+}
+
 static void OnDockPointerReleased(winrt::Windows::Foundation::IInspectable const& sender,
                                   winrt::Windows::UI::Xaml::Input::PointerRoutedEventArgs const& args) {
     try {
@@ -465,6 +494,7 @@ static void OnDockPointerReleased(winrt::Windows::Foundation::IInspectable const
         if (!el) return;
         auto kind = args.GetCurrentPoint(el).Properties().PointerUpdateKind();
         if (kind != winrt::Windows::UI::Input::PointerUpdateKind::LeftButtonReleased) return;
+        if (IsHoloStartButton(el)) HoloStartToggle();
         void* key = winrt::get_abi(el);
         // Already in the air: let the current hop finish instead of restarting it from the ground.
         for (auto const& p : g_pops) {
