@@ -486,6 +486,7 @@ IModule* PhoneModuleInstance() { return &g_phoneModule; }
 // Contract 6: status\phone_open.json {v, ts, view, pkg?} asks the bar to open its panel (hotkey, tray, Start's Mirror /
 // app tiles / Reply). Read once and deleted; a request older than 30 s is dropped; then the panel runs its own nonce handshake.
 void PhoneCheckOpenRequest() {
+    if (FindWindowW(L"HoloStart.Main", nullptr)) return;  // Holo Start (4.17) consumes it (its floating phone)
     const std::wstring path = XferDir() + L"\\phone_open.json";
     std::string txt;
     if (!PpReadSmall(path, txt)) return;

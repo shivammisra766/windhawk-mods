@@ -437,7 +437,11 @@ void IslandPaint() {
     g_isBody = {x0 + (LONG)L, g_isMon.top, x0 + (LONG)R, g_isMon.top + (LONG)B};
     g_isSurface.PresentCrop(g_isHwnd, POINT{x0 + cl, g_isMon.top}, POINT{cl, 0}, SIZE{cr - cl, cb},
                             (BYTE)(255.0f * (1.0f - Clamp01(g_cover.x)) + 0.5f));
-    if (!IsWindowVisible(g_isHwnd)) ShowWindow(g_isHwnd, SW_SHOWNOACTIVATE);
+    if (g_holoHide) {
+        if (IsWindowVisible(g_isHwnd)) ShowWindow(g_isHwnd, SW_HIDE);
+    } else if (!IsWindowVisible(g_isHwnd)) {
+        ShowWindow(g_isHwnd, SW_SHOWNOACTIVATE);
+    }
 }
 
 void IslandPointer(PointerEvent::Kind kind, LPARAM lp, bool left) {

@@ -182,6 +182,12 @@ bool g_connected = true;
 bool g_profileOpen = false;
 bool g_profileAtDown = false;
 UINT g_profileMessage = 0;
+// Holo Start (4.16): Holo Start blooms out of the island and draws its own pill in the same spot, so it asks us to
+// hide ours (registered message HoloStart.Island, wParam 1 = hide, 0 = show). Fail-safe: every 2 s while hidden, show
+// the pill again if Holo Start's window is gone or not visible (a crash can never leave it hidden).
+UINT g_holoIslandMsg = 0;
+bool g_holoHide = false;
+constexpr UINT_PTR kHoloTimer = 0x4E10;
 bool g_panelCold = false;
 bool g_quickHadFocus = false;
 bool g_searchHadFocus = false;

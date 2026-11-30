@@ -2,7 +2,7 @@
 // @id              top-bar
 // @name            Top bar
 // @description     Top bar with three bubbles in the Seelen toolbar style, drawn with Direct2D
-// @version         4.19
+// @version         4.20
 // @author          local
 // @include         windhawk.exe
 // @compilerOptions -lgdi32 -luser32 -lshell32 -ladvapi32 -lole32 -lversion -lwininet -liphlpapi -luuid -ld2d1 -ldwrite -lwindowscodecs -ldwmapi -lruntimeobject -loleaut32 -lsetupapi -lpdh -lwbemuuid
@@ -563,6 +563,12 @@ bool g_connected = true;
 bool g_profileOpen = false;
 bool g_profileAtDown = false;
 UINT g_profileMessage = 0;
+// Holo Start (4.16): Holo Start blooms out of the island and draws its own pill in the same spot, so it asks us to
+// hide ours (registered message HoloStart.Island, wParam 1 = hide, 0 = show). Fail-safe: every 2 s while hidden, show
+// the pill again if Holo Start's window is gone or not visible (a crash can never leave it hidden).
+UINT g_holoIslandMsg = 0;
+bool g_holoHide = false;
+constexpr UINT_PTR kHoloTimer = 0x4E10;
 bool g_panelCold = false;
 bool g_quickHadFocus = false;
 bool g_searchHadFocus = false;
@@ -7164,7 +7170,11 @@ void IslandPaint() {
     g_isBody = {x0 + (LONG)L, g_isMon.top, x0 + (LONG)R, g_isMon.top + (LONG)B};
     g_isSurface.PresentCrop(g_isHwnd, POINT{x0 + cl, g_isMon.top}, POINT{cl, 0}, SIZE{cr - cl, cb},
                             (BYTE)(255.0f * (1.0f - Clamp01(g_cover.x)) + 0.5f));
-    if (!IsWindowVisible(g_isHwnd)) ShowWindow(g_isHwnd, SW_SHOWNOACTIVATE);
+    if (g_holoHide) {
+        if (IsWindowVisible(g_isHwnd)) ShowWindow(g_isHwnd, SW_HIDE);
+    } else if (!IsWindowVisible(g_isHwnd)) {
+        ShowWindow(g_isHwnd, SW_SHOWNOACTIVATE);
+    }
 }
 
 void IslandPointer(PointerEvent::Kind kind, LPARAM lp, bool left) {
@@ -10494,7 +10504,35 @@ void PpTryProceed() {
 }
 
 // ---- public API ----
-void OpenPhonePanel(const wchar_t* view, const wchar_t* pkg) { PpOpen(view, pkg, false); }
+// Holo Start (4.17): while Holo Start runs, its floating phone replaces this panel. Requests go to it through
+// status\phone_open.json (contract 6), which Holo consumes (PhoneCheckOpenRequest leaves the file alone then).
+static bool HoloPhoneRedirect(const wchar_t* view, const wchar_t* pkg) {
+    if (!FindWindowW(L"HoloStart.Main", nullptr)) return false;
+    std::string p;
+    for (const wchar_t* c = pkg; c && *c && p.size() < 200; c++) {
+        if ((*c >= L'a' && *c <= L'z') || (*c >= L'A' && *c <= L'Z') || (*c >= L'0' && *c <= L'9') || *c == L'.' || *c == L'_') p += (char)*c;
+    }
+    const bool mirror = view && !wcscmp(view, L"mirror");
+    char json[400];
+    snprintf(json, sizeof(json), "{\"v\":1,\"ts\":%llu,\"view\":\"%s\"%s%s%s}", (unsigned long long)WallMs(),
+             mirror ? "mirror" : "hub", p.empty() ? "" : ",\"pkg\":\"", p.c_str(), p.empty() ? "" : "\"");
+    const std::wstring dst = XferDir() + L"\\phone_open.json", tmp = dst + L".holo.tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    const BOOL ok = WriteFile(h, json, (DWORD)strlen(json), &wrote, nullptr);
+    CloseHandle(h);
+    if (!ok || !MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+void OpenPhonePanel(const wchar_t* view, const wchar_t* pkg) {
+    if (HoloPhoneRedirect(view, pkg)) return;
+    PpOpen(view, pkg, false);
+}
 
 void PpOpen(const wchar_t* view, const wchar_t* pkg, bool retry) {
     g_pp.retried = retry;
@@ -10547,6 +10585,7 @@ void ClosePhonePanel() {
 }
 
 void TogglePhonePanel(const wchar_t* view, const wchar_t* pkg) {
+    if (HoloPhoneRedirect(view, pkg)) return;
     const bool mirror = view && !wcscmp(view, L"mirror");
     const std::wstring want = mirror ? L"mirror" : L"hub";
     if (g_pp.wnd && (g_pp.shown || g_pp.state == PhonePanelState::Opening) && !g_pp.closing && g_pp.view == want) {
@@ -11081,6 +11120,7 @@ IModule* PhoneModuleInstance() { return &g_phoneModule; }
 // Contract 6: status\phone_open.json {v, ts, view, pkg?} asks the bar to open its panel (hotkey, tray, Start's Mirror /
 // app tiles / Reply). Read once and deleted; a request older than 30 s is dropped; then the panel runs its own nonce handshake.
 void PhoneCheckOpenRequest() {
+    if (FindWindowW(L"HoloStart.Main", nullptr)) return;  // Holo Start (4.17) consumes it (its floating phone)
     const std::wstring path = XferDir() + L"\\phone_open.json";
     std::string txt;
     if (!PpReadSmall(path, txt)) return;
@@ -11363,6 +11403,26 @@ void RunAction(Action action) {
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_holoIslandMsg && msg == g_holoIslandMsg) {
+        g_holoHide = wp != 0;
+        if (g_holoHide) {
+            if (g_isHwnd) ShowWindow(g_isHwnd, SW_HIDE);
+            SetTimer(hwnd, kHoloTimer, 2000, nullptr);
+        } else {
+            KillTimer(hwnd, kHoloTimer);
+            RequestPaint();
+        }
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == kHoloTimer) {
+        HWND holo = FindWindowW(L"HoloStart.Main", nullptr);
+        if (!g_holoHide || !holo || !IsWindowVisible(holo)) {
+            g_holoHide = false;
+            KillTimer(hwnd, kHoloTimer);
+            RequestPaint();
+        }
+        return 0;
+    }
     if (msg == g_taskbarCreated && g_taskbarCreated) {
         if (wp == kTrayBridgeBroadcast || GetTickCount64() - g_trayBroadcastTick < 3000) {
             return 0;  // The tray bridge asking apps for their icons, not a new taskbar.
@@ -11647,6 +11707,7 @@ DWORD WINAPI BarThread(void*) {
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g_panelMessage = RegisterWindowMessageW(L"Windhawk_TopBar_PanelMode");
     g_profileMessage = RegisterWindowMessageW(L"Windhawk_TopBar_Profile");
+    g_holoIslandMsg = RegisterWindowMessageW(L"HoloStart.Island");
     g_hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                              kClassName, L"Top bar", WS_POPUP, 0, 0, 100, 40, nullptr, nullptr,
                              wc.hInstance, nullptr);
@@ -11655,6 +11716,7 @@ DWORD WINAPI BarThread(void*) {
     }
     ChangeWindowMessageFilterEx(g_hwnd, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_hwnd, WM_PROFILE_DONE, MSGFLT_ALLOW, nullptr);
+    if (g_holoIslandMsg) ChangeWindowMessageFilterEx(g_hwnd, g_holoIslandMsg, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
 
     g_settings = LoadSettings();

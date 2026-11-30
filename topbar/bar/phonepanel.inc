@@ -824,7 +824,35 @@ void PpTryProceed() {
 }
 
 // ---- public API ----
-void OpenPhonePanel(const wchar_t* view, const wchar_t* pkg) { PpOpen(view, pkg, false); }
+// Holo Start (4.17): while Holo Start runs, its floating phone replaces this panel. Requests go to it through
+// status\phone_open.json (contract 6), which Holo consumes (PhoneCheckOpenRequest leaves the file alone then).
+static bool HoloPhoneRedirect(const wchar_t* view, const wchar_t* pkg) {
+    if (!FindWindowW(L"HoloStart.Main", nullptr)) return false;
+    std::string p;
+    for (const wchar_t* c = pkg; c && *c && p.size() < 200; c++) {
+        if ((*c >= L'a' && *c <= L'z') || (*c >= L'A' && *c <= L'Z') || (*c >= L'0' && *c <= L'9') || *c == L'.' || *c == L'_') p += (char)*c;
+    }
+    const bool mirror = view && !wcscmp(view, L"mirror");
+    char json[400];
+    snprintf(json, sizeof(json), "{\"v\":1,\"ts\":%llu,\"view\":\"%s\"%s%s%s}", (unsigned long long)WallMs(),
+             mirror ? "mirror" : "hub", p.empty() ? "" : ",\"pkg\":\"", p.c_str(), p.empty() ? "" : "\"");
+    const std::wstring dst = XferDir() + L"\\phone_open.json", tmp = dst + L".holo.tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    const BOOL ok = WriteFile(h, json, (DWORD)strlen(json), &wrote, nullptr);
+    CloseHandle(h);
+    if (!ok || !MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+void OpenPhonePanel(const wchar_t* view, const wchar_t* pkg) {
+    if (HoloPhoneRedirect(view, pkg)) return;
+    PpOpen(view, pkg, false);
+}
 
 void PpOpen(const wchar_t* view, const wchar_t* pkg, bool retry) {
     g_pp.retried = retry;
@@ -877,6 +905,7 @@ void ClosePhonePanel() {
 }
 
 void TogglePhonePanel(const wchar_t* view, const wchar_t* pkg) {
+    if (HoloPhoneRedirect(view, pkg)) return;
     const bool mirror = view && !wcscmp(view, L"mirror");
     const std::wstring want = mirror ? L"mirror" : L"hub";
     if (g_pp.wnd && (g_pp.shown || g_pp.state == PhonePanelState::Opening) && !g_pp.closing && g_pp.view == want) {

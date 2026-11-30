@@ -223,6 +223,26 @@ void RunAction(Action action) {
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_holoIslandMsg && msg == g_holoIslandMsg) {
+        g_holoHide = wp != 0;
+        if (g_holoHide) {
+            if (g_isHwnd) ShowWindow(g_isHwnd, SW_HIDE);
+            SetTimer(hwnd, kHoloTimer, 2000, nullptr);
+        } else {
+            KillTimer(hwnd, kHoloTimer);
+            RequestPaint();
+        }
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == kHoloTimer) {
+        HWND holo = FindWindowW(L"HoloStart.Main", nullptr);
+        if (!g_holoHide || !holo || !IsWindowVisible(holo)) {
+            g_holoHide = false;
+            KillTimer(hwnd, kHoloTimer);
+            RequestPaint();
+        }
+        return 0;
+    }
     if (msg == g_taskbarCreated && g_taskbarCreated) {
         if (wp == kTrayBridgeBroadcast || GetTickCount64() - g_trayBroadcastTick < 3000) {
             return 0;  // The tray bridge asking apps for their icons, not a new taskbar.
@@ -507,6 +527,7 @@ DWORD WINAPI BarThread(void*) {
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g_panelMessage = RegisterWindowMessageW(L"Windhawk_TopBar_PanelMode");
     g_profileMessage = RegisterWindowMessageW(L"Windhawk_TopBar_Profile");
+    g_holoIslandMsg = RegisterWindowMessageW(L"HoloStart.Island");
     g_hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                              kClassName, L"Top bar", WS_POPUP, 0, 0, 100, 40, nullptr, nullptr,
                              wc.hInstance, nullptr);
@@ -515,6 +536,7 @@ DWORD WINAPI BarThread(void*) {
     }
     ChangeWindowMessageFilterEx(g_hwnd, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_hwnd, WM_PROFILE_DONE, MSGFLT_ALLOW, nullptr);
+    if (g_holoIslandMsg) ChangeWindowMessageFilterEx(g_hwnd, g_holoIslandMsg, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
 
     g_settings = LoadSettings();
