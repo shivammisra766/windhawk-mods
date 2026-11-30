@@ -30,8 +30,8 @@ const ISL_PAD: f32 = 20.0;
 #[derive(Default, Clone, Copy)]
 pub struct Tilt { pub x: f32, pub y: f32, pub vx: f32, pub vy: f32, pub tx: f32, pub ty: f32 }
 
-struct CellVis { vis: SpriteVisual, hover: SpriteVisual, focus: SpriteVisual }
-struct RowVis { vis: ContainerVisual, cells: Vec<CellVis>, shown: bool }
+pub(super) struct CellVis { pub(super) vis: SpriteVisual, pub(super) hover: SpriteVisual, focus: SpriteVisual }
+pub(super) struct RowVis { vis: ContainerVisual, pub(super) cells: Vec<CellVis>, shown: bool }
 
 pub struct Scene {
     pub g: Gfx,
@@ -57,7 +57,9 @@ pub struct Scene {
     pub rail: SpriteVisual,
     pub console: SpriteVisual,
     menu_v: SpriteVisual,
-    rows: Vec<RowVis>,
+    /// Polish (R2-6c): the tooltip of icon-only controls.
+    pub(super) tip_v: SpriteVisual,
+    pub(super) rows: Vec<RowVis>,
     pub heads: Vec<SpriteVisual>,
     flow: ContainerVisual,
     pin_hover: CompositionSurfaceBrush,
@@ -77,9 +79,9 @@ pub struct Scene {
     pub menu: Option<Menu>,
     pub menu_kbd: bool,
     pub caret: bool,
-    face_hits: Vec<Hit>,
+    pub(super) face_hits: Vec<Hit>,
     pub stack_max: f32,
-    console_hits: Vec<(D2D_RECT_F, Target)>,
+    pub(super) console_hits: Vec<(D2D_RECT_F, Target)>,
     rail_on: Option<char>,
     rail_top: bool,
     pub icons: HashMap<(String, u32), Option<Bitmap>>,
@@ -87,6 +89,11 @@ pub struct Scene {
     pub phone_icons: HashMap<String, Option<Bitmap>>,
     pub wallpaper: Option<Bitmap>,
     pub reduce_motion: bool,
+    /// Polish (memory): the drum's atlas surface, kept for the scene's life and redrawn in place.
+    atlas: Option<CompositionDrawingSurface>,
+    /// Polish (R2-6b): a pinned-tile drag in progress, and the pinned cells sliding to their previewed slots.
+    pub drag: Option<super::drag::PinDrag>,
+    pub(super) slides: HashMap<(usize, usize), super::drag::Slide>,
 }
 
 pub fn console_layout(p: &Painter, user: &str) -> (f32, f32) {
@@ -117,7 +124,27 @@ impl Scene {
         bloom.SetSize(v2(BW, BH)).unwrap();
 
         // the liquid shape: hangs from the top edge, concave fillets where it meets it
-        let shape = g.sprite(BW, BH, |p| draw_shape(p));
+        // polish (memory): a nine-grid of a small shape (the corners/fillets are fixed, the rest is flat) instead of a
+        // 1300 x 700 surface; same pixels
+        let shape = c.CreateSpriteVisual().unwrap();
+        shape.SetSize(v2(BW, BH)).unwrap();
+        {
+            let (nl, nt, nb) = (SIDE + 60.0, SIDE, 60.0);
+            let (nw, nh) = (2.0 * nl + 8.0, nt + nb + 8.0);
+            let ss = g.surface(nw, nh, |p| draw_shape_wh(p, nw, nh));
+            let px = ss.SizeInt32().map(|z| (z.Width as f32, z.Height as f32)).unwrap_or((nw, nh));
+            let (kx, ky) = (px.0 / nw, px.1 / nh);
+            let sb = c.CreateSurfaceBrushWithSurface(&ss).unwrap();
+            sb.SetStretch(CompositionStretch::Fill).unwrap();
+            let ng = c.CreateNineGridBrush().unwrap();
+            ng.SetSource(&sb).unwrap();
+            ng.SetInsetsWithValues(nl * kx, nt * ky, nl * kx, nb * ky).unwrap();
+            ng.SetLeftInsetScale(1.0 / kx).unwrap();
+            ng.SetRightInsetScale(1.0 / kx).unwrap();
+            ng.SetTopInsetScale(1.0 / ky).unwrap();
+            ng.SetBottomInsetScale(1.0 / ky).unwrap();
+            shape.SetBrush(&ng).unwrap();
+        }
         let sh = c.CreateDropShadow().unwrap();
         sh.SetBlurRadius(60.0).unwrap();
         sh.SetOffset(v3(0.0, 30.0, 0.0)).unwrap();
@@ -136,14 +163,14 @@ impl Scene {
             .unwrap();
         stage.SetClip(&clip).unwrap();
         bloom.Children().unwrap().InsertAtTop(&stage).unwrap();
-        let glow = g.sprite(STW, BH, |p| {
+        let glow = g.sprite_at(STW, BH, 0.25, |p| {
             let b = p.radial(STW * 0.5, BH * 0.44, STW * 0.34, BH * 0.52, &[(0.0, Rgba::rgba(64, 84, 232, 0.22)), (0.7, Rgba::rgba(64, 84, 232, 0.0))]);
             p.rrect(0.0, 0.0, STW, BH, 0.0, &b);
             let b = p.radial(STW * 0.5, BH, STW * 0.56, BH * 0.26, &[(0.0, Rgba::rgba(110, 90, 255, 0.12)), (0.75, Rgba::rgba(110, 90, 255, 0.0))]);
             p.rrect(0.0, 0.0, STW, BH, 0.0, &b);
         });
         stage.Children().unwrap().InsertAtTop(&glow).unwrap();
-        let glow2 = g.sprite(STW, BH, |p| {
+        let glow2 = g.sprite_at(STW, BH, 0.25, |p| {
             let b = p.radial(STW * 0.5, BH * 0.4, STW * 0.3, BH * 0.5, &[(0.0, Rgba::rgba(110, 128, 255, 0.34)), (0.7, Rgba::rgba(110, 128, 255, 0.0))]);
             p.rrect(0.0, 0.0, STW, BH, 0.0, &b);
         });
@@ -166,8 +193,14 @@ impl Scene {
         phonepos.Children().unwrap().InsertAtTop(&enter).unwrap();
         let rig = g.container();
         enter.Children().unwrap().InsertAtTop(&rig).unwrap();
+        // polish (memory): slices 1-6 are identical, they share one surface
+        let slice_s = [g.surface(phone::W, phone::H, |p| phone::draw_slice(p, 0)), g.surface(phone::W, phone::H, |p| phone::draw_slice(p, 1))];
         for i in (0..7).rev() {
-            let sl = g.sprite(phone::W, phone::H, |p| phone::draw_slice(p, i));
+            let sl = c.CreateSpriteVisual().unwrap();
+            sl.SetSize(v2(phone::W, phone::H)).unwrap();
+            let sb = c.CreateSurfaceBrushWithSurface(&slice_s[i.min(1)]).unwrap();
+            sb.SetStretch(CompositionStretch::Fill).unwrap();
+            sl.SetBrush(&sb).unwrap();
             sl.SetTransformMatrix(M4::t(0.0, 0.0, -((i + 1) as f32) * 2.0).comp()).unwrap();
             if i == 6 {
                 let sh = c.CreateDropShadow().unwrap();
@@ -192,7 +225,7 @@ impl Scene {
         gloss_clip
             .SetClip(&c.CreateRectangleClipWithSidesAndRadius(0.0, 0.0, phone::W, phone::H, v2(0.0, 0.0), v2(0.0, 0.0), v2(44.0, 44.0), v2(44.0, 44.0)).unwrap())
             .unwrap();
-        let gloss = g.sprite(phone::W * 2.0, phone::H * 2.0, |p| phone::draw_gloss(p));
+        let gloss = g.sprite_at(phone::W * 2.0, phone::H * 2.0, 0.25, |p| phone::draw_gloss(p));
         gloss_clip.Children().unwrap().InsertAtTop(&gloss).unwrap();
         rig.Children().unwrap().InsertAtTop(&gloss_clip).unwrap();
         let isl_ring = g.sprite(240.0, 38.0, |_| {});
@@ -210,6 +243,9 @@ impl Scene {
         let menu_v = g.sprite(10.0, 10.0, |_| {});
         menu_v.SetIsVisible(false).unwrap();
         bloom.Children().unwrap().InsertAtTop(&menu_v).unwrap();
+        let tip_v = g.sprite(10.0, 10.0, |_| {});
+        tip_v.SetIsVisible(false).unwrap();
+        bloom.Children().unwrap().InsertAtTop(&tip_v).unwrap();
 
         let brush = |w: f32, h: f32, r: f32, f: fn(&Painter, f32, f32, f32)| {
             let s = g.surface_at(w + 2.0 * PAD, h + 2.0 * PAD, 1.25, |p| f(p, w, h, r));
@@ -225,12 +261,12 @@ impl Scene {
 
         let lay = wings::layout(&m);
         let mut sc = Scene {
-            g, m, lay, media, bx: 0.0, by: 0.0, root, bloom, stage, world, enter, rig, face, face_bg, island, isl_ring, isl_w: 150.0, gloss, glow2, rail, console, menu_v,
+            g, m, lay, media, bx: 0.0, by: 0.0, root, bloom, stage, world, enter, rig, face, face_bg, island, isl_ring, isl_w: 150.0, gloss, glow2, rail, console, menu_v, tip_v,
             rows: Vec::new(), heads: Vec::new(), flow, pin_hover, lib_hover, pin_focus, lib_focus, hit_brush,
             y: 0.0, ty: 0.0, jump: None, tilt: Tilt { x: REST.0, y: REST.1, tx: REST.0, ty: REST.1, ..Default::default() }, hold: false,
             hover: None, focus: None, focus_visible: false, menu: None, menu_kbd: false, caret: true, face_hits: Vec::new(), stack_max: 0.0,
             console_hits: Vec::new(), rail_on: None, rail_top: true, icons, missing: Vec::new(), phone_icons: HashMap::new(), wallpaper: None,
-            reduce_motion: false,
+            reduce_motion: false, atlas: None, drag: None, slides: HashMap::new(),
         };
         sc.build_flow();
         sc.redraw_all();
@@ -277,6 +313,10 @@ impl Scene {
     }
 
     pub fn build_flow(&mut self) {
+        if let Some(d) = self.drag.take() {
+            d.remove(&self.bloom);
+        }
+        self.slides.clear();
         let _ = self.flow.Children().unwrap().RemoveAll();
         self.rows.clear();
         self.heads.clear();
@@ -298,15 +338,38 @@ impl Scene {
                 }
             }
         }
-        let (cw, chh) = (wings::PIN.w + 2.0 * PAD, wings::PIN.h + 2.0 * PAD);
+        // polish (memory): tiles are packed tight (their own size + a 2 px margin, ~40% of the old PAD-padded cells);
+        // the hover/focus overlays are children placed back on the PAD frame
+        let sizes: Vec<(f32, f32)> = items.iter().map(|it| if it.0 { (wings::PIN.w, wings::PIN.h) } else { (wings::LIB.w, wings::LIB.h) }).collect();
+        let scale = self.g.scale;
+        let pack = |over: f32| {
+            let k = scale * over;
+            // whole-pixel cell origins + a margin with PAD's sub-pixel phase: tiles rasterise exactly as before
+            let mg = ((2.0 * k).ceil() + (PAD * k).fract()) / k;
+            let limit = 2048.0 / k;
+            let (mut x, mut y, mut rh, mut aw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let mut org = Vec::with_capacity(sizes.len());
+            for &(w, h) in &sizes {
+                let (cw, ch) = (((w + 2.0 * mg) * k).ceil() / k, ((h + 2.0 * mg) * k).ceil() / k);
+                if x + cw > limit && x > 0.0 {
+                    x = 0.0;
+                    y += rh;
+                    rh = 0.0;
+                }
+                org.push((x, y));
+                x += cw;
+                aw = aw.max(x);
+                rh = rh.max(ch);
+            }
+            (org, aw.max(1.0), (y + rh).max(1.0), mg)
+        };
         let mut over = 1.25f32;
-        let cols = |over: f32| ((2048.0 / (cw * self.g.scale * over)).floor() as usize).max(1);
-        while (items.len().div_ceil(cols(over)) as f32 * chh * self.g.scale * over) > 8000.0 && over > 0.75 {
+        let mut pk = pack(over);
+        while pk.2 * scale * over > 8000.0 && over > 0.75 {
             over -= 0.125;
+            pk = pack(over);
         }
-        let ncol = cols(over);
-        let aw = ncol as f32 * cw;
-        let ah = (items.len().div_ceil(ncol).max(1)) as f32 * chh;
+        let (org, aw, ah, mg) = pk;
 
         // all icons in one strip -> one D2D bitmap for the whole atlas draw
         let strip_w: u32 = items.iter().filter_map(|it| it.3.as_ref().map(|b| b.width)).sum::<u32>().max(1);
@@ -328,19 +391,37 @@ impl Scene {
                 _ => srcs.push(None),
             }
         }
-        let atlas = self.g.surface_at(aw, ah, over, |p| {
+        let draw = |p: &Painter| {
 
             let sb = p.make_bitmap(&strip);
             for (k, (pin, kind, name, _, d)) in items.iter().enumerate() {
-                p.translate((k % ncol) as f32 * cw, (k / ncol) as f32 * chh);
+                p.translate(org[k].0 + mg - PAD, org[k].1 + mg - PAD);
                 let icon = match (&sb, srcs[k]) { (Some(b), Some(r)) => Some((b, r)), _ => None };
+                // a tile never paints into its neighbour's cell
+                unsafe { p.dc.PushAxisAlignedClip(&rect(PAD - mg, PAD - mg, sizes[k].0 + 2.0 * mg, sizes[k].1 + 2.0 * mg), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED) };
                 match kind {
                     CellKind::App(_) => wings::draw_tile(p, *pin, name, icon, *d),
                     CellKind::Chip(l, n) => wings::draw_chip(p, *l, *n),
                 }
+                unsafe { p.dc.PopAxisAlignedClip() };
             }
             p.reset();
-        });
+        };
+        // polish (memory): one atlas surface for the scene's life, redrawn in place
+        let atlas = match &self.atlas {
+            Some(s) => {
+                self.g.draw_into(s, aw, ah, over, draw);
+                s.clone()
+            }
+            None => {
+                let s = self.g.surface_at(aw, ah, over, draw);
+                self.atlas = Some(s.clone());
+                s
+            }
+        };
+        if std::env::var("HOLO_MEM").is_ok() {
+            eprintln!("atlas {aw:.0}x{ah:.0} logical, over {over}, {:?} px", atlas.SizeInt32().map(|z| (z.Width, z.Height)));
+        }
         let asz = atlas.SizeInt32().map(|z| (z.Width as f32, z.Height as f32)).unwrap_or((aw, ah));
         let (sx, sy) = (aw / asz.0, ah / asz.1); // logical units per surface pixel
         let mut k = 0usize;
@@ -368,7 +449,8 @@ impl Scene {
             for cell in &row.cells {
                 let pin = row.kind == RowKind::Pin;
                 let spec = row.spec();
-                let (w, h) = (spec.w + 2.0 * PAD, spec.h + 2.0 * PAD);
+                let (w, h) = (spec.w + 2.0 * mg, spec.h + 2.0 * mg); // the packed cell
+                let (ow, oh) = (spec.w + 2.0 * PAD, spec.h + 2.0 * PAD); // the overlays' padded frame
                 let v = self.g.comp.CreateSpriteVisual().unwrap();
                 v.SetSize(v2(w, h)).unwrap();
                 let b = self.g.comp.CreateSurfaceBrushWithSurface(&atlas).unwrap();
@@ -376,17 +458,19 @@ impl Scene {
                 b.SetHorizontalAlignmentRatio(0.0).unwrap();
                 b.SetVerticalAlignmentRatio(0.0).unwrap();
                 b.SetScale(v2(sx, sy)).unwrap();
-                b.SetOffset(v2(-((k % ncol) as f32 * cw), -((k / ncol) as f32 * chh))).unwrap();
+                b.SetOffset(v2(-org[k].0, -org[k].1)).unwrap();
                 k += 1;
                 v.SetBrush(&b).unwrap();
                 v.SetTransformMatrix((wings::place(cell.phi) * M4::t(-w / 2.0, -h / 2.0, 0.0)).comp()).unwrap();
                 v.SetCenterPoint(v3(w / 2.0, h / 2.0, 0.0)).unwrap();
                 let hover = self.g.comp.CreateSpriteVisual().unwrap();
-                hover.SetSize(v2(w, h)).unwrap();
+                hover.SetSize(v2(ow, oh)).unwrap();
+                hover.SetOffset(v3(mg - PAD, mg - PAD, 0.0)).unwrap();
                 hover.SetBrush(if pin { &self.pin_hover } else { &self.lib_hover }).unwrap();
                 hover.SetOpacity(0.0).unwrap();
                 let focus = self.g.comp.CreateSpriteVisual().unwrap();
-                focus.SetSize(v2(w, h)).unwrap();
+                focus.SetSize(v2(ow, oh)).unwrap();
+                focus.SetOffset(v3(mg - PAD, mg - PAD, 0.0)).unwrap();
                 focus.SetBrush(if pin { &self.pin_focus } else { &self.lib_focus }).unwrap();
                 focus.SetOpacity(0.0).unwrap();
                 if matches!(cell.kind, CellKind::Chip(..)) {
@@ -452,7 +536,7 @@ impl Scene {
         self.scroll_to(pos - wings::TOPV, false);
         // flash the letter tile
         if let Some(ci) = self.lay.rows[i].cells.iter().position(|c| matches!(c.kind, CellKind::Chip(x, _) if x == l)) {
-            let hv = &self.rows[i].cells[ci].hover;
+            let Some(hv) = self.rows.get(i).and_then(|r| r.cells.get(ci)).map(|c| &c.hover) else { return };
             if self.reduce_motion {
                 return;
             }
@@ -492,6 +576,9 @@ impl Scene {
             }
         }
         self.paint_tilt();
+        if self.drag_step(k) {
+            moving = true;
+        }
         moving
     }
     pub fn paint_tilt(&mut self) {
@@ -568,7 +655,7 @@ impl Scene {
         for (ri, row) in self.lay.rows.iter().enumerate() {
             for (ci, cell) in row.cells.iter().enumerate() {
                 let w = q(40.0 + cell.k as f32 * 16.0, 230.0);
-                let cv = &self.rows[ri].cells[ci];
+                let Some(cv) = self.rows.get(ri).and_then(|r| r.cells.get(ci)) else { continue };
                 cv.vis.SetOpacity(w).unwrap();
                 cv.vis.SetOffset(v3(0.0, 0.0, -160.0 * (1.0 - w))).unwrap();
             }
@@ -631,13 +718,12 @@ impl Scene {
         let lookup = |pkg: &str| icons.get(pkg).and_then(|b| b.as_ref().map(|b| Bitmap { width: b.width, height: b.height, bgra: b.bgra.clone() }));
         let ui = phone::FaceUi { hover: hv.as_ref(), focus: fo.as_ref(), phone_icons: &lookup, caret: self.caret };
         let m = &self.m;
-        let s = self.g.surface(phone::W, phone::H, |p| {
-            let (h, mx) = phone::draw_face(p, m, &ui);
-            hits = h;
-            maxs = mx;
-        });
         if let Ok(b) = self.face.Brush().and_then(|b| b.cast::<CompositionSurfaceBrush>()) {
-            b.SetSurface(&s).unwrap();
+            self.g.redraw_brush(&b, phone::W, phone::H, 1.0, |p| {
+                let (h, mx) = phone::draw_face(p, m, &ui);
+                hits = h;
+                maxs = mx;
+            });
         }
         self.face_hits = hits;
         self.stack_max = maxs.max(0.0);
@@ -649,7 +735,7 @@ impl Scene {
     pub fn redraw_island(&mut self) {
         let m = &self.m;
         let mut w = 150.0;
-        let _ = self.g.surface(1.0, 1.0, |p| w = phone::island_width(p, m));
+        self.g.measure_with(|p| w = phone::island_width(p, m));
         self.isl_w = w;
         let pad = ISL_PAD;
         self.g.redraw(&self.island, w + 2.0 * pad, 34.0 + 2.0 * pad, |p| phone::draw_island(p, m, w, pad));
@@ -768,7 +854,7 @@ impl Scene {
         let pic = self.m.user_pic.as_ref().map(|b| Bitmap { width: b.width, height: b.height, bgra: b.bgra.clone() });
         let mut w = 300.0;
         let mut me_w = 100.0;
-        let _ = self.g.surface(1.0, 1.0, |p| {
+        self.g.measure_with(|p| {
             let r = console_layout(p, &user);
             w = r.0;
             me_w = r.1;
@@ -825,9 +911,10 @@ impl Scene {
     }
 
     pub fn open_menu(&mut self, items: Vec<menu::Item>, x: f32, y: f32, app: Option<usize>, kbd: bool) {
-        let mut mn = Menu { items, x, y, sel: 0, hover: None, app };
+        let mut mn = Menu { items, x, y, sel: 0, hover: None, app, w: menu::W };
+        self.g.measure_with(|p| mn.w = mn.width(p));
         let h = mn.height();
-        mn.x = mn.x.clamp(8.0, BW - menu::W - 8.0);
+        mn.x = mn.x.clamp(8.0, BW - mn.w - 8.0);
         mn.y = mn.y.clamp(8.0, BH + 60.0 - h);
         self.menu = Some(mn);
         self.menu_kbd = kbd;
@@ -839,7 +926,7 @@ impl Scene {
     }
     pub fn redraw_menu(&mut self) {
         let Some(mn) = &self.menu else { return };
-        let (w, h) = (menu::W + 2.0 * menu::PAD, mn.height() + 2.0 * menu::PAD);
+        let (w, h) = (mn.w + 2.0 * menu::PAD, mn.height() + 2.0 * menu::PAD);
         let kbd = self.menu_kbd;
         self.g.redraw(&self.menu_v, w, h, |p| mn.draw(p, kbd));
         self.menu_v.SetOffset(v3(mn.x - menu::PAD, mn.y - menu::PAD, 0.0)).unwrap();
@@ -957,7 +1044,7 @@ impl Scene {
             if let Some(i) = mn.item_at(x - mn.x, y - mn.y) {
                 return Some(Target::MenuItem(i));
             }
-            if x >= mn.x && x <= mn.x + menu::W && y >= mn.y && y <= mn.y + mn.height() {
+            if x >= mn.x && x <= mn.x + mn.w && y >= mn.y && y <= mn.y + mn.height() {
                 return Some(Target::Shape);
             }
         }
@@ -1074,6 +1161,11 @@ impl Scene {
         let ci = row.cells.iter().enumerate().filter(|(_, c)| c.phi < 0.0).max_by(|a, b| a.1.k.cmp(&b.1.k)).map(|x| x.0).unwrap_or(0);
         Some(Target::Tile(r, ci))
     }
+    /// Polish (memory): Start has been hidden for a moment (its last frame is committed): hand the driver's, D2D's and
+    /// the composition device's spare allocations back. The surfaces stay, so the next open is still instant.
+    pub fn release_hidden(&mut self) {
+        self.g.trim();
+    }
     pub fn console_x(&self) -> f32 { self.console.Offset().map(|o| o.X).unwrap_or(0.0) }
 }
 
@@ -1093,18 +1185,18 @@ pub fn in_shape(x: f32, y: f32) -> bool {
 }
 
 /// The bloom shape: the near-black body fused to the top edge with concave 24px fillets.
-pub fn draw_shape(p: &Painter) {
+pub fn draw_shape_wh(p: &Painter, bw: f32, bh: f32) {
     let b: windows::Win32::Graphics::Direct2D::ID2D1Brush = p.brush(BG).into();
     let r = 60.0;
     p.path(&b, |s| unsafe {
         use windows::Win32::Graphics::Direct2D::Common::*;
         s.BeginFigure(pt(0.0, 0.0), D2D1_FIGURE_BEGIN_FILLED);
-        s.AddLine(pt(BW, 0.0));
-        arc(s, BW - SIDE, SIDE, SIDE, false);
-        s.AddLine(pt(BW - SIDE, BH - r));
-        arc(s, BW - SIDE - r, BH, r, true);
-        s.AddLine(pt(SIDE + r, BH));
-        arc(s, SIDE, BH - r, r, true);
+        s.AddLine(pt(bw, 0.0));
+        arc(s, bw - SIDE, SIDE, SIDE, false);
+        s.AddLine(pt(bw - SIDE, bh - r));
+        arc(s, bw - SIDE - r, bh, r, true);
+        s.AddLine(pt(SIDE + r, bh));
+        arc(s, SIDE, bh - r, r, true);
         s.AddLine(pt(SIDE, SIDE));
         arc(s, 0.0, 0.0, SIDE, false);
         s.EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -1112,10 +1204,10 @@ pub fn draw_shape(p: &Painter) {
     // inset 0 -1px 0 rgba(255,255,255,.06): a hairline along the bottom curve
     let geo = p.path_geo(|s| unsafe {
         use windows::Win32::Graphics::Direct2D::Common::*;
-        s.BeginFigure(pt(SIDE + 0.5, BH - r), D2D1_FIGURE_BEGIN_HOLLOW);
-        arc(s, SIDE + r, BH - 0.5, r - 0.5, false);
-        s.AddLine(pt(BW - SIDE - r, BH - 0.5));
-        arc(s, BW - SIDE - 0.5, BH - r, r - 0.5, false);
+        s.BeginFigure(pt(SIDE + 0.5, bh - r), D2D1_FIGURE_BEGIN_HOLLOW);
+        arc(s, SIDE + r, bh - 0.5, r - 0.5, false);
+        s.AddLine(pt(bw - SIDE - r, bh - 0.5));
+        arc(s, bw - SIDE - 0.5, bh - r, r - 0.5, false);
         s.EndFigure(D2D1_FIGURE_END_OPEN);
     });
     unsafe { p.dc.DrawGeometry(&geo, &p.brush(Rgba::rgba(255, 255, 255, 0.06)), 1.0, None) };

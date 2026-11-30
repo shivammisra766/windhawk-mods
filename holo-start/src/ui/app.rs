@@ -26,6 +26,8 @@ pub const WM_FRAME: u32 = WM_APP + 1;
 pub const WM_PHONE: u32 = WM_APP + 2;
 pub const WM_ICONS: u32 = WM_APP + 3;
 const T_HANDOFF: usize = 3;
+/// Polish (memory): 1.5 s after Start hides (its last frame committed), trim the graphics device's spare memory.
+const T_TRIM: usize = 4;
 
 type IconBatch = Vec<((String, u32), Option<sys::apps::Bitmap>)>;
 static ICON_RESULTS: std::sync::Mutex<IconBatch> = std::sync::Mutex::new(Vec::new());
@@ -48,7 +50,13 @@ pub struct App {
     pub msg_toggle: u32,
     last_frame: Instant,
     anim_t0: Option<Instant>,
-    pressed: Option<Target>,
+    pub(super) pressed: Option<Target>,
+    /// Polish (R2-6b): where a tile was pressed (bloom px); moving 6 px from it lifts the tile for a drag.
+    press_at: Option<(f32, f32)>,
+    /// QA: modifier keys held for --qa-keys steps (1 Ctrl, 2 Shift, 4 Alt), ORed with the real ones.
+    pub qa_mods: u8,
+    /// Polish (R2-6c): tooltip state (Start + floating phone).
+    pub(super) tips: super::access::Tips,
     tracking: bool,
     scale: f32,
     anim_thread: Option<std::thread::Thread>,
@@ -57,6 +65,8 @@ pub struct App {
     /// QA (--qa-keys): no window moves, no side effects; every effect is logged instead.
     pub qa: bool,
     pub log: Vec<String>,
+    /// Round 2: the floating phone (src/ui/float).
+    pub float: super::float::Float,
 }
 
 thread_local! {
@@ -120,6 +130,7 @@ pub fn new_model(apps: Vec<sys::apps::AppEntry>, pinned: Vec<String>, hub: &Phon
         now_ms: now_ms(),
         clock,
         date,
+        call: Default::default(),
     }
 }
 
@@ -127,7 +138,7 @@ fn empty_model() -> Model {
     Model {
         apps: Vec::new(), pinned: Vec::new(), phone: Default::default(), phone_apps: Vec::new(), sample: false, tab: Tab::Alerts, ringing: false,
         replying: None, reply_text: String::new(), sent: Default::default(), stack_scroll: 0.0, user: String::new(), user_pic: None, now_ms: 0,
-        clock: String::new(), date: String::new(),
+        clock: String::new(), date: String::new(), call: Default::default(),
     }
 }
 
@@ -165,10 +176,11 @@ pub fn main() {
     let anim = std::thread::Builder::new().name("holo-frames".into()).spawn(frame_thread).ok().map(|j| j.thread().clone());
     APP.with(|a| {
         *a.borrow_mut() = Some(App {
-            host, sc, hub, open: false, msg_toggle, last_frame: Instant::now(), anim_t0: None, pressed: None, tracking: false, scale: s, anim_thread: anim, handoff: None, qa: false, log: Vec::new(),
+            host, sc, hub, open: false, msg_toggle, last_frame: Instant::now(), anim_t0: None, pressed: None, press_at: None, qa_mods: 0, tips: Default::default(), tracking: false, scale: s, anim_thread: anim, handoff: None, qa: false, log: Vec::new(), float: super::float::Float::new(false),
         })
     });
     APP.with(|a| if let Some(app) = a.borrow_mut().as_mut() { app.load_icons() });
+    APP.with(|a| if let Some(app) = a.borrow_mut().as_mut() { app.float_init() }); // round 2: phone_open.json, restore the floating phone
     // after 3 crashes in 60 s: stay hidden and do not take the Win key (D11); the dock button still opens Start
     if !sys::life::safe_mode() {
         sys::hook::install(hwnd);
@@ -242,13 +254,15 @@ fn frame_thread() {
 
 // ---------------------------------------------------------------- window procedure
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // panics stop at the message boundary (D11): log and keep the resident process alive
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         APP.with(|a| {
             let Ok(mut b) = a.try_borrow_mut() else { return None };
             let app = b.as_mut()?;
-            app.on_message(hwnd, msg, wp, lp)
+            let r = app.on_message(hwnd, msg, wp, lp);
+            app.a11y_after(hwnd, msg); // polish (R2-6c): republish the UIA snapshot (only while a client listens)
+            r
         })
     }));
     match r {
@@ -274,7 +288,7 @@ fn key_down(vk: VIRTUAL_KEY) -> bool { unsafe { GetKeyState(vk.0 as i32) < 0 } }
 
 impl App {
     /// Record a side effect; true = QA mode, the caller must not perform it.
-    fn effect(&mut self, what: String) -> bool {
+    pub(super) fn effect(&mut self, what: String) -> bool {
         if self.qa {
             self.log.push(what);
         }
@@ -284,14 +298,16 @@ impl App {
     /// A QA app around an existing off-screen host and scene.
     pub fn new_qa(host: Host, sc: Scene, hub: PhoneHub) -> App {
         App {
-            host, sc, hub, open: false, msg_toggle: 0, last_frame: Instant::now(), anim_t0: None, pressed: None, tracking: false, scale: 1.0,
-            anim_thread: None, handoff: None, qa: true, log: Vec::new(),
+            host, sc, hub, open: false, msg_toggle: 0, last_frame: Instant::now(), anim_t0: None, pressed: None, press_at: None, qa_mods: 0, tips: Default::default(), tracking: false, scale: 1.0,
+            anim_thread: None, handoff: None, qa: true, log: Vec::new(), float: super::float::Float::new(true),
         }
     }
     pub fn qa_message(&mut self, msg: u32, wp: usize, lp: isize) { let h = self.host.hwnd; let _ = self.on_message(h, msg, WPARAM(wp), LPARAM(lp)); }
+    /// QA: a message the off-screen window received for real (UIA's WM_GETOBJECT / WM_A11Y).
+    pub fn qa_dispatch(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> { self.on_message(hwnd, msg, wp, lp) }
     pub fn qa_open(&mut self, pointer: bool) { self.show(pointer); }
 
-    fn kick(&mut self) {
+    pub(super) fn kick(&mut self) {
         if !ANIM_ON.swap(true, Ordering::SeqCst) {
             self.last_frame = Instant::now();
         }
@@ -301,6 +317,14 @@ impl App {
     }
 
     fn on_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        // polish (R2-6c): UI Automation for both windows
+        if let Some(r) = self.a11y_message(hwnd, msg, wp, lp) {
+            return Some(r);
+        }
+        // round 2: the floating phone's window and messages
+        if let Some(r) = self.float_route(hwnd, msg, wp, lp) {
+            return r;
+        }
         if msg == self.msg_toggle {
             match wp.0 {
                 1 => self.show(true),
@@ -327,7 +351,8 @@ impl App {
                         moving = true;
                     }
                 }
-                if !moving || !self.open {
+                let fl = self.float_frame();
+                if (!moving || !self.open) && !fl {
                     ANIM_ON.store(false, Ordering::SeqCst);
                 }
                 Some(LRESULT(0))
@@ -346,7 +371,7 @@ impl App {
                     self.sc.focus = None;
                     self.sc.set_focus(f, self.sc.focus_visible);
                     if !self.open {
-                        trim_working_set();
+                        self.schedule_trim();
                     }
                 }
                 Some(LRESULT(0))
@@ -367,6 +392,32 @@ impl App {
             }
             WM_MOUSEACTIVATE => Some(LRESULT(MA_ACTIVATE as isize)),
             WM_MOUSEMOVE => {
+                if self.float_start_move(wp, lp) {
+                    return Some(LRESULT(0));
+                }
+                // polish (R2-6b): a pressed tile that moves 6 px lifts; a lifted tile follows the pointer
+                {
+                    let (px, py) = lparam_pt(lp);
+                    let (x, y) = self.sc.to_bloom(px, py);
+                    if self.sc.drag.is_some() {
+                        if self.sc.drag_move(x, y) {
+                            self.kick();
+                        }
+                        return Some(LRESULT(0));
+                    }
+                    if let (Some(t @ Target::Tile(..)), Some((x0, y0))) = (self.pressed.clone(), self.press_at) {
+                        if wp.0 & 1 != 0 && self.sc.menu.is_none() && (x - x0).powi(2) + (y - y0).powi(2) > 36.0 {
+                            self.press_at = None;
+                            if self.sc.drag_begin(&t, x0, y0) {
+                                self.sc.press(&t, false);
+                                self.sc.set_hover(None);
+                                self.sc.drag_move(x, y);
+                                self.kick();
+                                return Some(LRESULT(0));
+                            }
+                        }
+                    }
+                }
                 if !self.tracking {
                     let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                     unsafe {
@@ -387,7 +438,8 @@ impl App {
                     }
                 } else if self.sc.menu.is_none() {
                     let hov = match &t { Some(Target::Shape) | Some(Target::Phone(Ph::Face)) | Some(Target::Phone(Ph::Stack)) | None => None, other => other.clone() };
-                    self.sc.set_hover(hov);
+                    self.sc.set_hover(hov.clone());
+                    self.tip_hover(hov);
                 }
                 if scene::in_shape(x, y) {
                     self.sc.aim(x, y, on_face);
@@ -401,11 +453,13 @@ impl App {
                 // WM_MOUSELEAVE
                 self.tracking = false;
                 self.sc.set_hover(None);
+                self.tip_hover(None);
                 self.sc.rest();
                 self.kick();
                 Some(LRESULT(0))
             }
             WM_LBUTTONDOWN => {
+                self.tip_reset();
                 let (px, py) = lparam_pt(lp);
                 let (x, y) = self.sc.to_bloom(px, py);
                 let t = self.sc.hit(x, y);
@@ -421,6 +475,10 @@ impl App {
                 if let Some(t) = &t {
                     self.sc.press(t, true);
                 }
+                if t == Some(Target::Phone(Ph::Face)) {
+                    self.float_start_press(lp); // round 2: the phone's body can be dragged out
+                }
+                self.press_at = if matches!(t, Some(Target::Tile(..))) { Some((x, y)) } else { None };
                 self.pressed = t;
                 unsafe {
                     let _ = SetCapture(hwnd);
@@ -428,8 +486,20 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_LBUTTONUP => {
+                self.float.press_start = None;
+                self.press_at = None;
                 unsafe {
                     let _ = ReleaseCapture();
+                }
+                if self.sc.drag.is_some() {
+                    // polish (R2-6b): drop: save the previewed order (nothing changes when it is the same)
+                    self.pressed = None;
+                    let app = self.sc.drag.as_ref().map(|d| d.app);
+                    if let Some(p) = self.sc.drag_end(true) {
+                        self.set_pins(p, app, false);
+                    }
+                    self.kick();
+                    return Some(LRESULT(0));
                 }
                 self.sc.hold = false;
                 let (px, py) = lparam_pt(lp);
@@ -493,6 +563,7 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                self.tip_reset();
                 let handled = self.on_key(VIRTUAL_KEY(wp.0 as u16));
                 if handled { Some(LRESULT(0)) } else { None }
             }
@@ -504,6 +575,16 @@ impl App {
                 match wp.0 {
                     T_CLOCK => self.tick(),
                     T_HANDOFF => self.finish_handoff(false),
+                    super::access::T_TIP => self.tip_show(),
+                    T_TRIM => {
+                        unsafe {
+                            let _ = KillTimer(self.host.hwnd, T_TRIM);
+                        }
+                        if !self.open {
+                            self.sc.release_hidden();
+                            trim_working_set();
+                        }
+                    }
                     T_CARET => {
                         self.sc.caret = !self.sc.caret;
                         if self.sc.m.replying.is_some() {
@@ -516,6 +597,13 @@ impl App {
             }
             WM_SETTINGCHANGE => {
                 self.sc.set_reduce_motion(reduce_motion());
+                None
+            }
+            WM_CAPTURECHANGED => {
+                if self.sc.drag.is_some() {
+                    self.sc.drag_end(false);
+                    self.kick();
+                }
                 None
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE => None,
@@ -532,7 +620,7 @@ impl App {
 
     // ---------------------------------------------------------------- open / close
 
-    fn show(&mut self, pointer: bool) {
+    pub(super) fn show(&mut self, pointer: bool) {
         if self.open {
             return;
         }
@@ -587,16 +675,18 @@ impl App {
                 let _ = SetTimer(self.host.hwnd, T_CLOCK, 1000, None);
             }
             sys::life::bar_island(true);
+            self.float.bar_sent = Some(true);
         }
         self.open = true;
         self.kick();
     }
 
-    fn hide(&mut self) {
+    pub(super) fn hide(&mut self) {
         if !self.open {
             return;
         }
         self.open = false;
+        self.tip_reset();
         self.anim_t0 = None;
         self.handoff = None;
         ANIM_ON.store(false, Ordering::SeqCst);
@@ -609,6 +699,11 @@ impl App {
         }
         self.sc.close_menu();
         self.sc.m.replying = None;
+        if self.sc.drag.is_some() {
+            self.sc.drag_end(false);
+        }
+        while self.sc.drag_step(1000.0) {} // nothing slides while hidden
+        self.sc.drag_step(1000.0);
         self.sc.entrance_clear();
         // stop the ringing loops: nothing animates while hidden (D4)
         let ring = self.sc.m.phone.call.clone();
@@ -616,12 +711,27 @@ impl App {
         self.sc.apply_call_state();
         self.sc.m.phone.call = ring;
         if !self.qa {
-            sys::life::bar_island(false);
+            // a phone hanging from the island keeps the bar's pill hidden (its own pill is in that spot)
+            let hung = self.float.hung_open();
+            sys::life::bar_island(hung);
+            self.float.bar_sent = Some(hung);
+            trim_working_set();
+            self.schedule_trim();
+        }
+    }
+
+    /// Polish (memory): trim the device once Start's last frame is committed (a trim right at hide frees little).
+    fn schedule_trim(&mut self) {
+        if !self.qa {
+            unsafe {
+                let _ = SetTimer(self.host.hwnd, T_TRIM, 1500, None);
+            }
+        } else {
             trim_working_set();
         }
     }
 
-    fn tick_quiet(&mut self) {
+    pub(super) fn tick_quiet(&mut self) {
         let (c, d) = clock_strings();
         self.sc.m.clock = c;
         self.sc.m.date = d;
@@ -630,6 +740,12 @@ impl App {
     fn tick(&mut self) {
         let old = (self.sc.m.clock.clone(), self.sc.m.elapsed());
         self.tick_quiet();
+        if self.sc.m.guard_tick(now_ms()) {
+            self.sc.apply_call_state();
+            self.sc.redraw_island();
+            self.sc.redraw_face();
+            self.float_redraw();
+        }
         if old.0 != self.sc.m.clock || (self.sc.m.call_live() && old.1 != self.sc.m.elapsed()) {
             self.sc.redraw_island();
             if self.sc.m.call_live() {
@@ -641,6 +757,7 @@ impl App {
         let st = self.hub.state();
         let prev_call = self.sc.m.phone.call.clone();
         self.sc.m.phone = st;
+        self.sc.m.guard_report(now_ms()); // call guard: a call the user ended stays hidden until the report changes
         self.sc.m.phone_apps = self.hub.apps();
         if self.sc.m.phone.call != prev_call {
             self.sc.apply_call_state();
@@ -659,6 +776,7 @@ impl App {
             self.sc.redraw_island();
             self.sc.apply_call_state();
         }
+        self.float_refresh();
     }
 
     // ---------------------------------------------------------------- actions
@@ -697,13 +815,13 @@ impl App {
         });
     }
 
-    fn act(&mut self, a: PhoneAction) {
+    pub(super) fn act(&mut self, a: PhoneAction) {
         if !self.effect(format!("phone {a:?}")) {
             let _ = self.hub.act(a);
         }
     }
 
-    fn activate(&mut self, t: &Target, kbd: bool) {
+    pub(super) fn activate(&mut self, t: &Target, kbd: bool) {
         match t.clone() {
             Target::Tile(..) => {
                 if let Some(i) = self.sc.app_of(t) {
@@ -743,7 +861,7 @@ impl App {
         }
     }
 
-    fn phone_action(&mut self, p: Ph) {
+    pub(super) fn phone_action(&mut self, p: Ph) {
         let m = &mut self.sc.m;
         match p {
             Ph::Dnd => {
@@ -757,8 +875,9 @@ impl App {
                 self.act(PhoneAction::Ring(on));
             }
             Ph::Mirror => {
-                self.act(PhoneAction::Mirror);
+                // R2-5: Start's Mirror opens the floating phone on Mirror (not the island's panel)
                 self.hide();
+                self.float_open(Some(super::float::Mode::Mirror), None, true);
                 return;
             }
             Ph::TabAlerts => { m.tab = Tab::Alerts; m.stack_scroll = 0.0; }
@@ -800,15 +919,22 @@ impl App {
                 self.sc.redraw_island();
             }
             Ph::Reject | Ph::End => {
-                m.phone.call = CallState::Idle;
+                // call guard: send the action AND hide the card now; it stays hidden until the phone reports a change
+                m.hide_call();
                 self.act(if p == Ph::Reject { PhoneAction::Reject } else { PhoneAction::End });
                 self.sc.apply_call_state();
                 self.sc.redraw_island();
             }
             Ph::App(pkg) => {
-                self.act(PhoneAction::OpenApp(pkg));
+                // R2-5: a phone app opens the floating phone mirroring that app
                 self.hide();
+                self.float_open(Some(super::float::Mode::Mirror), Some(pkg), true);
                 return;
+            }
+            Ph::CallDismiss => {
+                m.hide_call(); // local only: the phone stopped reporting this call
+                self.sc.apply_call_state();
+                self.sc.redraw_island();
             }
             Ph::Stack | Ph::Face => return,
         }
@@ -816,7 +942,7 @@ impl App {
         self.sc.redraw_island();
     }
 
-    fn send_reply(&mut self, k: String) {
+    pub(super) fn send_reply(&mut self, k: String) {
         let text = self.sc.m.reply_text.trim().to_string();
         if text.is_empty() {
             return;
@@ -861,16 +987,10 @@ impl App {
             Cmd::Pin | Cmd::Unpin => {
                 if let Some(a) = app {
                     let id = self.sc.m.apps[a].id.clone();
-                    if it.cmd == Cmd::Pin { self.sc.m.pinned.push(id.clone()) } else { self.sc.m.pinned.retain(|p| *p != id) }
-                    if !self.effect(format!("pins {}", self.sc.m.pinned.len())) {
-                        sys::pins::save(&self.sc.m.pinned);
-                    }
-                    self.sc.build_flow();
-                    self.sc.entrance_clear();
-                    // keep focus on the same app wherever it now lives
-                    let t = self.find_tile(a);
-                    self.sc.focus = None;
-                    self.sc.set_focus(t, self.sc.focus_visible);
+                    let mut p = self.sc.m.pinned.clone();
+                    if it.cmd == Cmd::Pin { p.push(id) } else { p.retain(|x| *x != id) }
+                    let vis = self.sc.focus_visible;
+                    self.set_pins(p, Some(a), vis);
                 }
             }
             Cmd::AccountSettings => {
@@ -887,6 +1007,46 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Save a new pinned order and rebuild the drum; focus stays on `app` wherever it now lives.
+    fn set_pins(&mut self, pins: Vec<String>, app: Option<usize>, visible: bool) {
+        self.sc.m.pinned = pins;
+        let names: Vec<String> = self.sc.m.pinned.iter().filter_map(|id| self.sc.m.by_id(id)).map(|i| self.sc.m.apps[i].name.clone()).collect();
+        if !self.effect(format!("pins {} [{}]", self.sc.m.pinned.len(), names.join(", "))) {
+            sys::pins::save(&self.sc.m.pinned);
+        }
+        self.sc.build_flow();
+        self.sc.entrance_clear();
+        let t = app.and_then(|a| self.find_tile(a));
+        self.sc.focus = None;
+        self.sc.set_focus(t, visible);
+    }
+
+    /// Polish (R2-6b): Alt+Shift+Arrow moves the focused pinned tile one slot that way (it takes that neighbour's
+    /// place; at a wing's inner edge Left/Right cross to the other wing).
+    fn move_pin(&mut self, vk: VIRTUAL_KEY) {
+        let Some(Target::Tile(r, c)) = self.sc.focus.clone() else { return };
+        let rows = &self.sc.lay.rows;
+        if rows[r].kind != wings::RowKind::Pin {
+            return;
+        }
+        let x = rows[r].cells[c].phi;
+        let to = self.grid_target(r, c, vk).filter(|(r2, _)| rows[*r2].kind == wings::RowKind::Pin).or_else(|| {
+            let inward = (vk == VK_RIGHT && x < 0.0) || (vk == VK_LEFT && x > 0.0);
+            if !inward {
+                return None;
+            }
+            rows[r].cells.iter().enumerate().filter(|(_, k)| k.phi.signum() != x.signum() && matches!(k.kind, CellKind::App(_))).min_by(|a, b| a.1.phi.abs().total_cmp(&b.1.phi.abs())).map(|(j, _)| (r, j))
+        });
+        let (Some(app), Some((r2, c2))) = (self.sc.app_of(&Target::Tile(r, c)), to) else { return };
+        let Some(other) = self.sc.app_of(&Target::Tile(r2, c2)) else { return };
+        let pos = |a: usize| self.sc.m.pinned.iter().position(|p| *p == self.sc.m.apps[a].id);
+        let (Some(i), Some(j)) = (pos(app), pos(other)) else { return };
+        let mut p = self.sc.m.pinned.clone();
+        let id = p.remove(i);
+        p.insert(j, id);
+        self.set_pins(p, Some(app), true);
     }
 
     fn find_tile(&self, app: usize) -> Option<Target> {
@@ -913,8 +1073,25 @@ impl App {
             }
             return false; // characters arrive as WM_CHAR and are buffered
         }
-        let ctrl = key_down(VK_CONTROL);
-        let shift = key_down(VK_SHIFT);
+        let ctrl = key_down(VK_CONTROL) || self.qa_mods & 1 != 0;
+        let shift = key_down(VK_SHIFT) || self.qa_mods & 2 != 0;
+        let alt = key_down(VK_MENU) || self.qa_mods & 4 != 0;
+        if self.sc.drag.is_some() {
+            // a drag owns the keyboard: Esc puts the tile back
+            if vk == VK_ESCAPE {
+                self.sc.drag_end(false);
+                self.pressed = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                self.kick();
+            }
+            return true;
+        }
+        if ctrl && shift && vk == VK_P {
+            self.float_pop_out(); // round 2: Ctrl+Shift+P pops the phone out of Start
+            return true;
+        }
         // menus first
         if let Some(mn) = &mut self.sc.menu {
             let n = mn.items.len();
@@ -943,6 +1120,10 @@ impl App {
             }
         }
         self.sc.focus_visible = true;
+        if alt && shift && matches!(vk, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) {
+            self.move_pin(vk);
+            return true;
+        }
         match vk {
             VK_ESCAPE => self.hide(),
             VK_RETURN | VK_SPACE => {
@@ -1016,7 +1197,9 @@ impl App {
             return;
         }
         if let (Some(late), Some(ch)) = (&mut self.handoff, char::from_u32(c)) {
-            if !ch.is_control() {
+            // R1: every character goes to the one running hand-off (typed once, in order); `late` only keeps what it
+            // refused (normally nothing), re-typed by finish_handoff
+            if !ch.is_control() && (self.qa || !sys::handoff::extend(&ch.to_string())) {
                 late.push(ch);
             }
             return;
@@ -1069,7 +1252,7 @@ impl App {
         }
     }
 
-    fn focus_and_reveal(&mut self, t: Target) {
+    pub(super) fn focus_and_reveal(&mut self, t: Target) {
         if let Target::Tile(r, _) = t {
             self.sc.reveal(r);
             self.kick();
@@ -1086,41 +1269,45 @@ impl App {
 
     /// Arrows inside the wings walk the drum grid; at a wing's edge they fall through to the geometric move.
     fn arrow(&mut self, vk: VIRTUAL_KEY) {
-        let cur = self.sc.focus.clone();
-        if let Some(Target::Tile(r, c)) = cur {
-            let rows = &self.sc.lay.rows;
-            let x = rows[r].cells[c].phi;
-            let mut to: Option<(usize, usize)> = None;
-            let apps_of = |i: usize| -> Vec<(usize, f32)> {
-                rows[i].cells.iter().enumerate().filter(|(_, c)| matches!(c.kind, CellKind::App(_))).map(|(j, c)| (j, c.phi)).collect()
-            };
-            if vk == VK_UP || vk == VK_DOWN {
-                let d: i32 = if vk == VK_DOWN { 1 } else { -1 };
-                let mut i = r as i32 + d;
-                while i >= 0 && (i as usize) < rows.len() && to.is_none() {
-                    let ts = apps_of(i as usize);
-                    if !ts.is_empty() {
-                        let same: Vec<_> = ts.iter().filter(|t| t.1.signum() == x.signum()).cloned().collect();
-                        let pool = if same.is_empty() { &ts } else { &same };
-                        let best = pool.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).unwrap();
-                        to = Some((i as usize, best.0));
-                    }
-                    i += d;
-                }
-            } else {
-                let d = if vk == VK_RIGHT { 1.0 } else { -1.0 };
-                let side: Vec<_> = apps_of(r).into_iter().filter(|t| t.1.signum() == x.signum() && (t.1 - x) * d > 0.0).collect();
-                if let Some(b) = side.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())) {
-                    to = Some((r, b.0));
-                }
-            }
-            if let Some((ri, ci)) = to {
+        if let Some(Target::Tile(r, c)) = self.sc.focus.clone() {
+            if let Some((ri, ci)) = self.grid_target(r, c, vk) {
                 self.sc.jump = None;
                 self.focus_and_reveal(Target::Tile(ri, ci));
                 return;
             }
         }
         self.geo_move(vk);
+    }
+
+    /// The drum-grid neighbour of tile (r, c) in the arrow's direction (same wing first), if any.
+    fn grid_target(&self, r: usize, c: usize, vk: VIRTUAL_KEY) -> Option<(usize, usize)> {
+        let rows = &self.sc.lay.rows;
+        let x = rows[r].cells[c].phi;
+        let mut to: Option<(usize, usize)> = None;
+        let apps_of = |i: usize| -> Vec<(usize, f32)> {
+            rows[i].cells.iter().enumerate().filter(|(_, c)| matches!(c.kind, CellKind::App(_))).map(|(j, c)| (j, c.phi)).collect()
+        };
+        if vk == VK_UP || vk == VK_DOWN {
+            let d: i32 = if vk == VK_DOWN { 1 } else { -1 };
+            let mut i = r as i32 + d;
+            while i >= 0 && (i as usize) < rows.len() && to.is_none() {
+                let ts = apps_of(i as usize);
+                if !ts.is_empty() {
+                    let same: Vec<_> = ts.iter().filter(|t| t.1.signum() == x.signum()).cloned().collect();
+                    let pool = if same.is_empty() { &ts } else { &same };
+                    let best = pool.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).unwrap();
+                    to = Some((i as usize, best.0));
+                }
+                i += d;
+            }
+        } else {
+            let d = if vk == VK_RIGHT { 1.0 } else { -1.0 };
+            let side: Vec<_> = apps_of(r).into_iter().filter(|t| t.1.signum() == x.signum() && (t.1 - x) * d > 0.0).collect();
+            if let Some(b) = side.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())) {
+                to = Some((r, b.0));
+            }
+        }
+        to
     }
 
     fn geo_move(&mut self, vk: VIRTUAL_KEY) {

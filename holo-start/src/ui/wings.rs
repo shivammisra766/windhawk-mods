@@ -225,7 +225,8 @@ pub fn draw_tile(p: &Painter, pin: bool, name: &str, icon: IconRef, icon_px: f32
     }
     let side = if pin { 6.0 } else { 4.0 };
     let ly = iy + isz + gap;
-    p.text(&Text::new(name, fs, Rgba::hex(0xe6e9fb)).center().lines(2, fs * lh), PAD + side, ly, s.w - side * 2.0, fs * lh * 2.0 + 2.0);
+    let bh = if p.g.text_scale > 1.0 { PAD + s.h - ly - 3.0 } else { fs * lh * 2.0 + 2.0 };
+    p.text(&Text::new(name, fs, Rgba::hex(0xe6e9fb)).center().lines(2, fs * lh), PAD + side, ly, s.w - side * 2.0, bh);
 }
 
 pub fn draw_chip(p: &Painter, l: char, n: usize) {

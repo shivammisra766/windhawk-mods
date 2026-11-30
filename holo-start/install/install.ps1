@@ -41,6 +41,21 @@ $pdb = [IO.Path]::ChangeExtension($Source, '.pdb')
 if (Test-Path -LiteralPath $pdb) { Copy-Item -LiteralPath $pdb -Destination $Dest -Force }
 Write-Host "Installed $Exe"
 
+# 2b. WebView2 loader for phone mirroring (R2-3): bin\webview2\WebView2Loader.dll (x64) + its BSD licence/notice.
+#     The app loads it by full path only while Mirror is shown; without it Mirror reports "not available".
+$wvSrc = Join-Path $PSScriptRoot 'webview2'
+$wvDest = Join-Path $Dest 'webview2'
+if (Test-Path -LiteralPath (Join-Path $wvSrc 'WebView2Loader.dll')) {
+    New-Item -ItemType Directory -Force -Path $wvDest | Out-Null
+    foreach ($f in 'WebView2Loader.dll', 'LICENSE.txt', 'NOTICE.txt') {
+        $p = Join-Path $wvSrc $f
+        if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $wvDest -Force }
+    }
+    Write-Host "Installed $wvDest\WebView2Loader.dll"
+} else {
+    Write-Warning "install\webview2\WebView2Loader.dll missing: phone mirroring will be unavailable"
+}
+
 # 3. Per-user logon task (re-registered every time so changes here take effect).
 $action = New-ScheduledTaskAction -Execute $Exe -WorkingDirectory $Dest
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user

@@ -57,6 +57,8 @@ pub fn draw_face_bg(p: &Painter, wallpaper: Option<&Bitmap>) {
             layerOptions: D2D1_LAYER_OPTIONS1_NONE,
         };
         p.dc.PushLayer(&params, None);
+        // polish (memory): release our references (D2D holds its own); leaked masks kept every draw's target alive
+        drop((std::mem::ManuallyDrop::into_inner(params.geometricMask), std::mem::ManuallyDrop::into_inner(params.opacityBrush)));
     }
     p.fill(SX, 0.0, SW, SH, 0.0, Rgba::hex(0x0b0f2e));
     if let Some(wp) = wallpaper {
@@ -74,7 +76,10 @@ pub fn draw_face_bg(p: &Painter, wallpaper: Option<&Bitmap>) {
 }
 
 /// Draws the whole face; returns the hit list (and the content height of the stack for scrolling).
-pub fn draw_face(p: &Painter, m: &Model, ui: &FaceUi) -> (Vec<Hit>, f32) {
+pub fn draw_face(p: &Painter, m: &Model, ui: &FaceUi) -> (Vec<Hit>, f32) { draw_face_h(p, m, ui, SH) }
+
+/// draw_face with another screen height (the floating phone, round 2): the stack and the footer follow `sh`.
+pub fn draw_face_h(p: &Painter, m: &Model, ui: &FaceUi, sh: f32) -> (Vec<Hit>, f32) {
     let mut hits = Vec::new();
     let is = |t: &Ph| ui.hover == Some(t);
     let fo = |t: &Ph| ui.focus == Some(t);
@@ -82,7 +87,7 @@ pub fn draw_face(p: &Painter, m: &Model, ui: &FaceUi) -> (Vec<Hit>, f32) {
     let live = m.call_live();
 
     // the screen content is clipped to the screen (the background lives in its own sprite, drawn once)
-    let screen = p.path_geo(|s| bottom_rounded(s, SX, 0.0, SW, SH, 37.0));
+    let screen = p.path_geo(|s| bottom_rounded(s, SX, 0.0, SW, sh, 37.0));
     unsafe {
         use windows::Win32::Graphics::Direct2D::*;
         use windows::core::Interface;
@@ -96,6 +101,8 @@ pub fn draw_face(p: &Painter, m: &Model, ui: &FaceUi) -> (Vec<Hit>, f32) {
             layerOptions: D2D1_LAYER_OPTIONS1_NONE,
         };
         p.dc.PushLayer(&params, None);
+        // polish (memory): release our references (D2D holds its own); leaked masks kept every draw's target alive
+        drop((std::mem::ManuallyDrop::into_inner(params.geometricMask), std::mem::ManuallyDrop::into_inner(params.opacityBrush)));
     }
 
     // header: name + battery
@@ -119,7 +126,9 @@ pub fn draw_face(p: &Painter, m: &Model, ui: &FaceUi) -> (Vec<Hit>, f32) {
     let lw = m.link_word();
     p.text(&Text::new(&lw, 12.5, TEXT2), CX + 6.0 + 14.0, y, 150.0, 18.0);
     if !m.offline() {
-        p.text(&Text::new(&m.date, 12.5, DIM).right(), CX + 90.0, y, CW - 96.0, 18.0);
+        // the date starts after the link word (they would collide under Windows text scaling)
+        let dx = (CX + 6.0 + 14.0 + p.measure(&Text::new(&lw, 12.5, TEXT2)) + 10.0).max(CX + 90.0);
+        p.text(&Text::new(&m.date, 12.5, DIM).right(), dx, y, CX + CW - 6.0 - dx, 18.0);
     }
     y = 113.0;
 
@@ -145,6 +154,22 @@ pub fn draw_face(p: &Painter, m: &Model, ui: &FaceUi) -> (Vec<Hit>, f32) {
             hit(&mut hits, bx, y + 10.0, 40.0, 40.0, t);
             bx -= 48.0;
         }
+        y += ch + 10.0;
+    } else if m.call.unknown {
+        // call guard: a live call with no caller and no status change for 2 min while the phone keeps updating
+        let ch = 70.0;
+        p.fill(CX, y, CW, ch, 22.0, Rgba::rgba(255, 255, 255, 0.08));
+        p.ring(CX, y, CW, ch, 22.0, 1.0, Rgba::rgba(255, 255, 255, 0.16));
+        let t = Ph::CallDismiss;
+        let lbl = Text::new("Dismiss", 12.5, TEXT).w(600).center();
+        let bw = p.measure(&lbl) + 24.0;
+        let bx = CX + CW - 10.0 - bw;
+        p.text(&Text::new("Call status unknown", 14.5, TEXT).w(600), CX + 14.0, y + 10.0, CW - 28.0, 20.0);
+        p.text(&Text::new("The phone stopped reporting it", 12.0, TEXT2).lines(2, 15.0), CX + 14.0, y + 32.0, bx - CX - 22.0, 32.0);
+        p.fill(bx, y + 32.0, bw, 28.0, 14.0, if is(&t) { CARD_HI } else { CARD });
+        p.text_mid(&lbl, bx, y + 46.0, bw);
+        if fo(&t) { focus_ring(p, bx, y + 32.0, bw, 28.0, 14.0); }
+        hit(&mut hits, bx, y + 32.0, bw, 28.0, t);
         y += ch + 10.0;
     }
 
@@ -217,11 +242,11 @@ pub fn draw_face(p: &Painter, m: &Model, ui: &FaceUi) -> (Vec<Hit>, f32) {
 
     // footer
     let foot_h = if m.sample { 26.0 } else { 4.0 };
-    let foot_y = SH - 8.0 - foot_h;
+    let foot_y = sh - 8.0 - foot_h;
     if m.sample {
         p.text(&Text::new("Sample phone data", 12.0, Rgba::hex(0x9aa1c6)).center(), SX, foot_y - 1.0, SW, 17.0);
     }
-    p.fill(SX + SW / 2.0 - 48.0, SH - 12.0, 96.0, 4.0, 2.0, Rgba::rgba(255, 255, 255, 0.4));
+    p.fill(SX + SW / 2.0 - 48.0, sh - 12.0, 96.0, 4.0, 2.0, Rgba::rgba(255, 255, 255, 0.4));
 
     // the stack (notifications or phone apps), scrollable, fading out at the bottom
     let st_y = y;
@@ -289,6 +314,8 @@ pub fn draw_face(p: &Painter, m: &Model, ui: &FaceUi) -> (Vec<Hit>, f32) {
                         layerOptions: D2D1_LAYER_OPTIONS1_NONE,
                     };
                     p.dc.PushLayer(&params, None);
+                    // polish (memory): release our references (D2D holds its own); leaked masks kept every draw's target alive
+                    drop((std::mem::ManuallyDrop::into_inner(params.geometricMask), std::mem::ManuallyDrop::into_inner(params.opacityBrush)));
                     content_h = draw_stack(&mut stack_hits);
                     p.dc.PopLayer();
                 }
@@ -384,8 +411,12 @@ fn notif(p: &Painter, m: &Model, n: &crate::sys::phone::Notif, x: f32, y: f32, w
         let mut items = Vec::new();
         if n.can_reply { items.push((Ph::Reply(n.key.clone()), "Reply")); }
         items.push((Ph::Open(n.key.clone()), "Open on phone"));
+        // text scaling: the row of pills shrinks its labels to stay inside the card
+        let all: String = items.iter().map(|i| i.1).collect::<Vec<_>>().join("");
+        let room = w - 60.0 - 6.0 * (items.len() as f32 - 1.0) - 20.0 * items.len() as f32;
+        let fs = p.fit_size(&Text::new(&all, 12.0, TEXT), room);
         for (t, l) in items {
-            let lt = Text::new(l, 12.0, TEXT);
+            let lt = Text::new(l, fs, TEXT);
             let bw = p.measure(&lt) + 20.0;
             p.fill(bx, yy, bw, 26.0, 12.0, if is(&t) { Rgba::rgba(255, 255, 255, 0.14) } else { Rgba::rgba(255, 255, 255, 0.08) });
             p.text_mid(&lt, bx + 10.0, yy + 13.0, bw);

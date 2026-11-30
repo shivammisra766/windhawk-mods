@@ -39,7 +39,53 @@ pub struct PhoneState {
 pub enum PhoneAction {
     Dnd(bool), Ring(bool), Dismiss(String), Reply { key: String, text: String },
     Answer, Reject, End, OpenApp(String), Mirror, OpenNotif(String),
+    /// R2-4 (proposed contract addition, REQUESTS.md R2): a navigation/volume key on the phone,
+    /// `{"action":"key","key":"back|home|recents|vol_down|vol_up"}`.
+    Key(PhoneKey),
 }
+
+/// Phone keys for the mirror's controls row (R2-4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneKey { Back, Home, Recents, VolDown, VolUp }
+
+impl PhoneKey {
+    /// The contract name ("back", "home", "recents", "vol_down", "vol_up").
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PhoneKey::Back => "back",
+            PhoneKey::Home => "home",
+            PhoneKey::Recents => "recents",
+            PhoneKey::VolDown => "vol_down",
+            PhoneKey::VolUp => "vol_up",
+        }
+    }
+}
+
+/// Which page of the agent's phone panel to open (contract 3/4/6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelView { #[default] Hub, Mirror }
+
+impl PanelView {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PanelView::Hub => "hub",
+            PanelView::Mirror => "mirror",
+        }
+    }
+}
+
+/// A "show the phone" request from the agent (status\phone_open.json, contract 6 / R2-5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhoneOpen { pub view: PanelView, pub pkg: Option<String> }
+
+/// The agent's answer to our panel_open (status\phone_panel.json, contract 4).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelTicket { pub port: u16, pub ticket: String, pub exp_ms: i64 }
+
+/// phone_open.json older than this is ignored (contract 6).
+pub const OPEN_MAX_AGE_MS: i64 = 30_000;
+/// How long request_panel waits for phone_panel.json (the agent may have to start its web server).
+pub const PANEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// island.json older than this means the agent is not running (island-contract: "~2 minutes").
 pub const STALE_MS: i64 = 120_000;
@@ -253,6 +299,7 @@ pub fn action_json(a: &PhoneAction, ts: i64, nonce: &str) -> std::io::Result<Str
         PhoneAction::Mirror => ("panel_open", json!({"view": "mirror", "show": true})),
         // No per-notification view exists in the panel; open the hub (it lists the notification with reply/dismiss).
         PhoneAction::OpenNotif(_) => ("panel_open", json!({"view": "hub", "show": true})),
+        PhoneAction::Key(k) => ("key", json!({"key": k.as_str()})),
     };
     let mut doc = json!({"v": 1, "ts": ts, "nonce": nonce, "action": action});
     if let (Some(d), Value::Object(extra)) = (doc.as_object_mut(), args) {
@@ -273,6 +320,109 @@ pub fn write_action(root: &Path, a: &PhoneAction) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Contract 3/4: write `panel_open {view, pkg?}` (no "show": the agent answers only through phone_panel.json) and
+/// return its nonce, which the agent echoes in status\phone_panel.json.
+pub fn write_panel_open(root: &Path, view: PanelView, pkg: Option<&str>) -> std::io::Result<String> {
+    use serde_json::json;
+    let dir = root.join("control").join("phone");
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "control\\phone is missing (PCTracker not set up)"));
+    }
+    let nonce = random_hex(16);
+    let mut doc = json!({"v": 1, "ts": now_ms(), "nonce": nonce, "action": "panel_open", "view": view.as_str()});
+    if let Some(p) = pkg {
+        if !valid_pkg(p) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad package"));
+        }
+        doc["pkg"] = json!(p);
+    }
+    atomic_write(&dir.join(format!("{}.json", random_hex(8))), doc.to_string().as_bytes())?;
+    Ok(nonce)
+}
+
+/// Parse status\phone_panel.json. Some only if it answers `nonce`, has a valid port and a URL-safe ticket, and
+/// (when `now` > 0 and the file has `exp`) has not expired.
+pub fn parse_panel_ticket(text: &str, nonce: &str, now: i64) -> Option<PanelTicket> {
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    if nonce.is_empty() || v.get("nonce").and_then(Value::as_str) != Some(nonce) {
+        return None;
+    }
+    let port = v.get("port").and_then(Value::as_u64).filter(|p| (1..=65535).contains(p))? as u16;
+    let ticket = v.get("ticket").and_then(Value::as_str)?;
+    let url_safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~');
+    if ticket.is_empty() || ticket.len() > 512 || !ticket.chars().all(url_safe) {
+        return None;
+    }
+    let exp_ms = v.get("exp").and_then(Value::as_i64).unwrap_or(0);
+    if now > 0 && exp_ms > 0 && exp_ms < now {
+        return None;
+    }
+    Some(PanelTicket { port, ticket: ticket.into(), exp_ms })
+}
+
+/// `http://127.0.0.1:<port>/open?t=<ticket>[&view=mirror][&pkg=..]` (contract 4). An invalid pkg is left out.
+pub fn panel_url(t: &PanelTicket, view: PanelView, pkg: Option<&str>) -> String {
+    let mut u = format!("http://127.0.0.1:{}/open?t={}", t.port, t.ticket);
+    if view == PanelView::Mirror {
+        u.push_str("&view=mirror");
+    }
+    if let Some(p) = pkg.filter(|p| valid_pkg(p)) {
+        u.push_str("&pkg=");
+        u.push_str(p);
+    }
+    u
+}
+
+/// Wait (polling every 100 ms, up to `timeout`) for status\phone_panel.json answering `nonce`; delete it once read.
+/// Files answering another nonce (e.g. the top bar's) are left alone. Err(TimedOut) if no answer came.
+pub fn wait_panel_ticket(root: &Path, nonce: &str, timeout: std::time::Duration) -> std::io::Result<PanelTicket> {
+    let path = root.join("status").join("phone_panel.json");
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+                if v.get("nonce").and_then(Value::as_str) == Some(nonce) {
+                    let _ = std::fs::remove_file(&path);
+                    return parse_panel_ticket(&text, nonce, now_ms()).ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "phone_panel.json: bad or expired ticket")
+                    });
+                }
+            }
+        }
+        if start.elapsed() >= timeout {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the phone agent did not answer panel_open"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Parse status\phone_open.json (contract 6). None if garbled, `ts` missing, or (when `now` > 0) older than 30 s or
+/// more than 5 s in the future. Unknown view -> Hub; invalid pkg -> None.
+pub fn parse_phone_open(text: &str, now: i64) -> Option<PhoneOpen> {
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    if !v.is_object() {
+        return None;
+    }
+    let ts = v.get("ts").and_then(Value::as_i64)?;
+    if now > 0 && (now - ts > OPEN_MAX_AGE_MS || ts - now > 5_000) {
+        return None;
+    }
+    let view = match v.get("view").and_then(Value::as_str).unwrap_or("hub").to_ascii_lowercase().as_str() {
+        "mirror" => PanelView::Mirror,
+        _ => PanelView::Hub,
+    };
+    let pkg = v.get("pkg").and_then(Value::as_str).filter(|p| valid_pkg(p)).map(String::from);
+    Some(PhoneOpen { view, pkg })
+}
+
+/// Read and delete status\phone_open.json (always deleted, even when stale or garbled). None if absent/invalid.
+pub fn take_phone_open(root: &Path, now: i64) -> Option<PhoneOpen> {
+    let path = root.join("status").join("phone_open.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    parse_phone_open(&text, now)
+}
+
 struct Shared {
     root: PathBuf,
     state: Mutex<PhoneState>,
@@ -281,6 +431,17 @@ struct Shared {
     stop: AtomicBool,
     dir: AtomicIsize,
     fixture: bool,
+    on_open: Mutex<Option<Arc<dyn Fn(PhoneOpen) + Send + Sync>>>,
+}
+
+impl Shared {
+    /// Consume status\phone_open.json if a handler is registered (otherwise leave it for whoever else watches).
+    fn check_open(&self) {
+        let Some(cb) = self.on_open.lock().ok().and_then(|g| g.clone()) else { return };
+        if let Some(o) = take_phone_open(&self.root, now_ms()) {
+            cb(o);
+        }
+    }
 }
 
 impl Shared {
@@ -345,6 +506,7 @@ impl PhoneHub {
             stop: AtomicBool::new(false),
             dir: AtomicIsize::new(0),
             fixture: false,
+            on_open: Mutex::new(None),
         });
         sh.reload();
         let s2 = sh.clone();
@@ -366,6 +528,7 @@ impl PhoneHub {
             stop: AtomicBool::new(true),
             dir: AtomicIsize::new(0),
             fixture: true,
+            on_open: Mutex::new(None),
         });
         PhoneHub { sh, thread: None }
     }
@@ -401,6 +564,35 @@ impl PhoneHub {
     /// Queue an action file (atomic temp+rename, v/ts/nonce per contract). Err if the folder is missing.
     pub fn act(&self, a: PhoneAction) -> std::io::Result<()> {
         write_action(&self.sh.root, &a).map(|_| ())
+    }
+
+    /// R2-5: consume status\phone_open.json ("show the phone", contract 6) from now on and call `cb` with the
+    /// requested view/pkg (stale requests > 30 s are deleted and ignored). Called from the watcher thread (or a
+    /// short-lived thread for a file already waiting at registration): post a message to the UI from it.
+    /// Until this is called the file is left alone (the top bar may still consume it). No effect on fixture hubs.
+    pub fn on_open(&self, cb: Box<dyn Fn(PhoneOpen) + Send + Sync>) {
+        if let Ok(mut g) = self.sh.on_open.lock() {
+            *g = Some(Arc::from(cb));
+        }
+        if !self.sh.fixture {
+            let sh = self.sh.clone();
+            let _ = std::thread::Builder::new().name("holo-phone-open".into()).spawn(move || sh.check_open());
+        }
+    }
+
+    /// Contract 3/4 handshake for the mirror/hub page: writes panel_open {view, pkg} with our own nonce, waits (on a
+    /// worker thread, up to PANEL_TIMEOUT) for status\phone_panel.json echoing it, deletes it, and calls `done` with
+    /// the URL to load (`http://127.0.0.1:<port>/open?t=<ticket>[&view=mirror][&pkg=..]`, pass it to
+    /// mirror::Mirror::navigate) or Err(message). `done` runs on the worker thread: post the result to the UI.
+    pub fn request_panel(&self, view: PanelView, pkg: Option<String>, done: Box<dyn FnOnce(Result<String, String>) + Send>) {
+        let root = self.sh.root.clone();
+        let _ = std::thread::Builder::new().name("holo-phone-panel".into()).spawn(move || {
+            let r = write_panel_open(&root, view, pkg.as_deref())
+                .and_then(|nonce| wait_panel_ticket(&root, &nonce, PANEL_TIMEOUT))
+                .map(|t| panel_url(&t, view, pkg.as_deref()))
+                .map_err(|e| e.to_string());
+            done(r);
+        });
     }
 
     /// The PCTracker root this hub reads/writes.
@@ -459,6 +651,7 @@ fn watch(sh: Arc<Shared>, changed: Box<dyn Fn() + Send + Sync>) {
         if sh.reload() {
             changed(); // the folder (re)appeared
         }
+        sh.check_open();
         let mut buf = vec![0u32; 4096]; // 16 KB, DWORD aligned
         loop {
             if sh.stop.load(Ordering::SeqCst) {
@@ -481,11 +674,15 @@ fn watch(sh: Arc<Shared>, changed: Box<dyn Fn() + Send + Sync>) {
                 break; // cancelled, folder deleted, ...
             }
             let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, got as usize) };
-            if got == 0 || notify_names(bytes).iter().any(|n| n.eq_ignore_ascii_case("island.json")) {
+            let names = if got == 0 { Vec::new() } else { notify_names(bytes) };
+            if got == 0 || names.iter().any(|n| n.eq_ignore_ascii_case("island.json")) {
                 std::thread::sleep(std::time::Duration::from_millis(40)); // coalesce temp+rename bursts
                 if sh.reload() {
                     changed();
                 }
+            }
+            if got == 0 || names.iter().any(|n| n.eq_ignore_ascii_case("phone_open.json")) {
+                sh.check_open();
             }
         }
         sh.dir.store(0, Ordering::SeqCst);

@@ -6,6 +6,7 @@ pub mod apps;
 pub mod handoff;
 pub mod hook;
 pub mod life;
+pub mod mirror;
 pub mod paths;
 pub mod phone;
 pub mod pins;

@@ -15,6 +15,8 @@ pub struct Menu {
     pub hover: Option<usize>,
     /// The app the menu is about (app menus).
     pub app: Option<usize>,
+    /// Width (W, or wider when Windows text scaling makes a label + shortcut longer).
+    pub w: f32,
 }
 
 pub const PAD: f32 = 20.0; // room for the shadow around the menu surface
@@ -67,28 +69,37 @@ impl Menu {
             .collect()
     }
     pub fn item_at(&self, lx: f32, ly: f32) -> Option<usize> {
-        if lx < 5.0 || lx > W - 5.0 { return None; }
+        if lx < 5.0 || lx > self.w - 5.0 { return None; }
         self.rows().iter().position(|(y, h)| ly >= *y && ly < y + h)
     }
+    /// The width the items need (label + gap + shortcut), at least W.
+    pub fn width(&self, p: &Painter) -> f32 {
+        let need = self.items.iter().map(|it| {
+            let k = if it.kbd.is_empty() { 0.0 } else { p.measure(&Text::new(it.kbd, 11.5, Rgba::hex(0))) + 16.0 };
+            5.0 + 10.0 + 16.0 + 10.0 + p.measure(&Text::new(it.label, 13.0, Rgba::hex(0))) + k + 10.0 + 5.0
+        });
+        need.fold(W, f32::max).ceil()
+    }
     pub fn draw(&self, p: &Painter, keyboard: bool) {
+        let mw = self.w;
         let h = self.height();
-        p.shadow(PAD, PAD, W, h, 10.0, 0.0, 12.0, 32.0, 0.0, Rgba::rgba(0, 0, 0, 0.45));
-        p.fill(PAD, PAD, W, h, 10.0, Rgba::hex(0x26283a));
+        p.shadow(PAD, PAD, mw, h, 10.0, 0.0, 12.0, 32.0, 0.0, Rgba::rgba(0, 0, 0, 0.45));
+        p.fill(PAD, PAD, mw, h, 10.0, Rgba::hex(0x26283a));
         for (i, ((y, ih), it)) in self.rows().iter().zip(&self.items).enumerate() {
             if it.sep_before {
-                p.fill(PAD + 6.0, PAD + y - 5.0, W - 12.0, 1.0, 0.0, Rgba::rgba(255, 255, 255, 0.08));
+                p.fill(PAD + 6.0, PAD + y - 5.0, mw - 12.0, 1.0, 0.0, Rgba::rgba(255, 255, 255, 0.08));
             }
             let on = self.hover == Some(i) || (keyboard && self.sel == i);
             if on {
-                p.fill(PAD + 5.0, PAD + y, W - 10.0, *ih, 6.0, Rgba::rgba(255, 255, 255, 0.08));
+                p.fill(PAD + 5.0, PAD + y, mw - 10.0, *ih, 6.0, Rgba::rgba(255, 255, 255, 0.08));
             }
             if keyboard && self.sel == i {
-                p.ring(PAD + 5.0, PAD + y, W - 10.0, *ih, 6.0, 1.5, Rgba::hex(0xc9d3ff));
+                p.ring(PAD + 5.0, PAD + y, mw - 10.0, *ih, 6.0, 1.5, Rgba::hex(0xc9d3ff));
             }
             p.icon(it.icon, PAD + 5.0 + 10.0 + 8.0, PAD + y + ih / 2.0, 15.0, Rgba::hex(0xe6e9fb));
-            p.text_mid(&Text::new(it.label, 13.0, Rgba::hex(0xeef0f8)), PAD + 5.0 + 10.0 + 16.0 + 10.0, PAD + y + ih / 2.0, 160.0);
+            p.text_mid(&Text::new(it.label, 13.0, Rgba::hex(0xeef0f8)), PAD + 5.0 + 10.0 + 16.0 + 10.0, PAD + y + ih / 2.0, mw - 61.0);
             if !it.kbd.is_empty() {
-                p.text_mid(&Text::new(it.kbd, 11.5, Rgba::hex(0x9aa2c4)).right(), PAD + 5.0, PAD + y + ih / 2.0, W - 10.0 - 10.0);
+                p.text_mid(&Text::new(it.kbd, 11.5, Rgba::hex(0x9aa2c4)).right(), PAD + 5.0, PAD + y + ih / 2.0, mw - 10.0 - 10.0);
             }
         }
     }

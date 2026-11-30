@@ -36,6 +36,8 @@ pub enum Ph {
     Reject,
     End,
     App(String),
+    /// Dismiss a call card whose status is unknown (call guard).
+    CallDismiss,
     Stack, // the notification list (wheel target)
     Face,
 }
@@ -67,7 +69,17 @@ pub struct Model {
     pub now_ms: i64,
     pub clock: String,
     pub date: String,
+    /// Call guard (the phone may miss its "idle" event): the call as last REPORTED by the hub, since when, the reported
+    /// call the user ended/declined/dismissed (hidden until the report changes), and the "status unknown" flag.
+    pub call: CallGuard,
 }
+
+pub type CallKey = (CallState, String, Option<i64>);
+#[derive(Clone, Debug, Default)]
+pub struct CallGuard { pub seen: CallKey, pub since_ms: i64, pub hidden: Option<CallKey>, pub unknown: bool }
+
+/// A call shown as live with no caller name and no status change for this long reads as "Call status unknown".
+pub const CALL_UNKNOWN_MS: i64 = 120_000;
 
 pub fn letter_of(name: &str) -> char {
     match name.chars().next() {
@@ -93,7 +105,46 @@ impl Model {
         }
         g
     }
-    pub fn call_live(&self) -> bool { self.phone.call == CallState::Active }
+    pub fn call_live(&self) -> bool { self.phone.call == CallState::Active && !self.call.unknown }
+    /// The hub just reported `self.phone`: remember the reported call, hide it if the user already ended it (until the
+    /// report changes: a new state or a new call), and judge "status unknown".
+    pub fn guard_report(&mut self, now: i64) {
+        let key: CallKey = (self.phone.call.clone(), self.phone.caller.clone(), self.phone.call_started_ms);
+        if key != self.call.seen {
+            self.call.seen = key.clone();
+            self.call.since_ms = now;
+            if self.call.hidden.as_ref().is_some_and(|h| *h != key) {
+                self.call.hidden = None;
+            }
+        }
+        if self.call.hidden.as_ref() == Some(&key) {
+            self.phone.call = CallState::Idle;
+            self.phone.caller.clear();
+            self.phone.call_started_ms = None;
+        }
+        self.guard_tick(now);
+    }
+    /// Time-based part of the guard (clock tick). True when the "unknown" flag changed.
+    pub fn guard_tick(&mut self, now: i64) -> bool {
+        let (st, caller, _) = &self.call.seen;
+        let unknown = self.call.hidden.is_none()
+            && self.phone.call == CallState::Active
+            && *st == CallState::Active
+            && caller.trim().is_empty()
+            && self.phone.link == Link::Connected // the agent is still updating island.json (fresh ts)
+            && now - self.call.since_ms > CALL_UNKNOWN_MS;
+        let changed = unknown != self.call.unknown;
+        self.call.unknown = unknown;
+        changed
+    }
+    /// End / Decline / Dismiss: hide the reported call right away and keep it hidden until the report changes.
+    pub fn hide_call(&mut self) {
+        self.call.hidden = Some(self.call.seen.clone());
+        self.call.unknown = false;
+        self.phone.call = CallState::Idle;
+        self.phone.caller.clear();
+        self.phone.call_started_ms = None;
+    }
     pub fn call_ringing(&self) -> bool { self.phone.call == CallState::Ringing }
     pub fn offline(&self) -> bool { self.phone.link == Link::Offline }
     pub fn link_word(&self) -> String {
@@ -157,5 +208,65 @@ pub fn app_color(name: &str) -> u32 {
             let h = n.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
             [0x4f7cf0, 0x7d5bd6, 0x2a9ad8, 0x1fa855, 0xc13584, 0xfc8019, 0x5f6bd6][(h % 7) as usize]
         }
+    }
+}
+
+#[cfg(test)]
+mod call_guard_tests {
+    use super::*;
+    fn model() -> Model {
+        Model {
+            apps: vec![], pinned: vec![], phone: PhoneState { link: Link::Connected, ..Default::default() }, phone_apps: vec![], sample: false,
+            tab: Tab::Alerts, ringing: false, replying: None, reply_text: String::new(), sent: HashMap::new(), stack_scroll: 0.0,
+            user: String::new(), user_pic: None, now_ms: 0, clock: String::new(), date: String::new(), call: Default::default(),
+        }
+    }
+    fn report(m: &mut Model, st: CallState, caller: &str, started: Option<i64>, now: i64) {
+        m.phone.call = st;
+        m.phone.caller = caller.into();
+        m.phone.call_started_ms = started;
+        m.guard_report(now);
+    }
+    #[test]
+    fn ended_call_stays_hidden_until_the_report_changes() {
+        let mut m = model();
+        report(&mut m, CallState::Active, "Amma", Some(1), 10);
+        assert!(m.call_live());
+        m.hide_call(); // End pressed
+        assert!(!m.call_live());
+        report(&mut m, CallState::Active, "Amma", Some(1), 2_000); // the phone missed "idle"
+        assert!(!m.call_live() && m.phone.caller.is_empty());
+        report(&mut m, CallState::Idle, "", None, 3_000); // a real change: follow it again
+        assert!(m.call.hidden.is_none());
+        report(&mut m, CallState::Active, "Amma", Some(5_000), 5_000); // a new call shows
+        assert!(m.call_live());
+    }
+    #[test]
+    fn declined_ring_shows_when_answered_elsewhere() {
+        let mut m = model();
+        report(&mut m, CallState::Ringing, "Bob", None, 10);
+        m.hide_call();
+        report(&mut m, CallState::Ringing, "Bob", None, 20);
+        assert!(!m.call_ringing());
+        report(&mut m, CallState::Active, "Bob", Some(30), 30); // a new state
+        assert!(m.call_live());
+    }
+    #[test]
+    fn nameless_stuck_call_reads_unknown_after_two_minutes() {
+        let mut m = model();
+        report(&mut m, CallState::Active, "", Some(1), 0);
+        assert!(!m.guard_tick(CALL_UNKNOWN_MS - 1) && !m.call.unknown);
+        assert!(m.guard_tick(CALL_UNKNOWN_MS + 1) && m.call.unknown && !m.call_live());
+        m.hide_call(); // Dismiss
+        report(&mut m, CallState::Active, "", Some(1), CALL_UNKNOWN_MS + 5);
+        assert!(!m.call.unknown && !m.call_live());
+        // a named call never reads unknown; an offline link never does either
+        let mut n = model();
+        report(&mut n, CallState::Active, "Amma", Some(1), 0);
+        assert!(!n.guard_tick(10 * CALL_UNKNOWN_MS));
+        let mut o = model();
+        report(&mut o, CallState::Active, "", Some(1), 0);
+        o.phone.link = Link::Reconnecting;
+        assert!(!o.guard_tick(10 * CALL_UNKNOWN_MS));
     }
 }

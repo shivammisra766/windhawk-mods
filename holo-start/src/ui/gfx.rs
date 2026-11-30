@@ -34,6 +34,9 @@ pub struct Gfx {
     pub easing: CompositionEasingFunction,
     /// Grayscale text with more contrast (light text on the near-black reads like Chromium's).
     text_params: Option<IDWriteRenderingParams>,
+    scratch: RefCell<Option<CompositionDrawingSurface>>,
+    /// Polish (R2-6c): Windows "Text size" (Settings > Accessibility), 1.0 - 2.25; applied to every text (not icons).
+    pub text_scale: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,7 +62,8 @@ impl Gfx {
         unsafe {
             let mut d3d = None;
             let mut ctx = None;
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            // polish (memory): no driver worker thread; its command heaps cost ~20 MB private and Start draws little
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
             let r = D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut d3d), None, Some(&mut ctx));
             if r.is_err() {
                 D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut d3d), None, Some(&mut ctx))?;
@@ -74,9 +78,12 @@ impl Gfx {
             let gdev = interop.CreateGraphicsDevice(&d2d)?;
             let easing = comp.CreateCubicBezierEasingFunction(Vector2 { X: 0.23, Y: 1.0 }, Vector2 { X: 0.32, Y: 1.0 })?.cast()?;
             let text_params = dwrite.CreateCustomRenderingParams(1.2, 1.0, 0.0, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC).ok();
-            Ok(Gfx { d3d, d3d_ctx: ctx.unwrap(), dxgi, d2d_factory, d2d, dwrite, comp, gdev, scale: 1.0, formats: RefCell::new(HashMap::new()), easing, text_params })
+            Ok(Gfx { d3d, d3d_ctx: ctx.unwrap(), dxgi, d2d_factory, d2d, dwrite, comp, gdev, scale: 1.0, formats: RefCell::new(HashMap::new()), easing, text_params, scratch: RefCell::new(None), text_scale: text_scale() })
         }
     }
+
+    /// The size text of `size` px is drawn at: Windows text scaling applies to text, not to icon glyphs.
+    pub fn text_px(&self, family: &str, size: f32) -> f32 { if family == FONT_ICONS { size } else { size * self.text_scale } }
 
     pub fn format(&self, family: &str, size: f32, weight: i32) -> IDWriteTextFormat {
         let key = (family.to_string(), (size * 100.0) as u32, weight);
@@ -104,15 +111,69 @@ impl Gfx {
     }
 
     /// Re-draw a sprite created by `sprite` (same logical size or a new one).
+    /// Polish (memory): the sprite's surface is drawn again in place (resized if needed) instead of allocating a new
+    /// one per redraw; a new surface per hover/clock/phone redraw grew private bytes by ~45 MB in a minute of use.
     pub fn redraw(&self, v: &SpriteVisual, w: f32, h: f32, draw: impl FnOnce(&Painter)) {
         v.SetSize(Vector2 { X: w, Y: h }).unwrap();
-        let s = self.surface(w, h, draw);
         if let Ok(b) = v.Brush().and_then(|b| b.cast::<CompositionSurfaceBrush>()) {
-            b.SetSurface(&s).unwrap();
+            self.redraw_brush(&b, w, h, 1.0, draw);
         }
+    }
+    /// Draw into a surface brush's own drawing surface (created on first use).
+    pub fn redraw_brush(&self, b: &CompositionSurfaceBrush, w: f32, h: f32, over: f32, draw: impl FnOnce(&Painter)) {
+        match b.Surface().ok().and_then(|s| s.cast::<CompositionDrawingSurface>().ok()) {
+            Some(s) => self.draw_into(&s, w, h, over, draw),
+            None => {
+                let s = self.surface_at(w, h, over, draw);
+                b.SetSurface(&s).unwrap();
+            }
+        }
+    }
+    /// Redraw an existing drawing surface at (w, h) logical, resizing it when the pixel size changed.
+    pub fn draw_into(&self, s: &CompositionDrawingSurface, w: f32, h: f32, over: f32, draw: impl FnOnce(&Painter)) {
+        let sc = self.scale * over;
+        let pw = (w * sc).ceil().max(1.0);
+        let ph = (h * sc).ceil().max(1.0);
+        let cur = s.SizeInt32().map(|z| (z.Width, z.Height)).unwrap_or((0, 0));
+        if cur != (pw as i32, ph as i32) {
+            let _ = s.Resize(windows::Graphics::SizeInt32 { Width: pw as i32, Height: ph as i32 });
+        }
+        self.paint(s, w, h, pw, ph, draw);
+    }
+    /// A painter for measuring text only (one cached 1x1 surface, nothing visible).
+    pub fn measure_with(&self, f: impl FnOnce(&Painter)) {
+        let s = self.scratch.borrow_mut().get_or_insert_with(|| self.surface(1.0, 1.0, |_| {})).clone();
+        self.draw_into(&s, 1.0, 1.0, 1.0 / self.scale.max(0.01), f);
     }
 
     pub fn surface(&self, w: f32, h: f32, draw: impl FnOnce(&Painter)) -> CompositionDrawingSurface { self.surface_at(w, h, 1.0, draw) }
+
+    /// A sprite rasterised `over` times the device scale (polish: smooth gradients at 1/4 scale look the same and
+    /// cost 1/16 of the memory).
+    pub fn sprite_at(&self, w: f32, h: f32, over: f32, draw: impl FnOnce(&Painter)) -> SpriteVisual {
+        let v = self.comp.CreateSpriteVisual().unwrap();
+        v.SetSize(Vector2 { X: w, Y: h }).unwrap();
+        let s = self.surface_at(w, h, over, draw);
+        let b = self.comp.CreateSurfaceBrushWithSurface(&s).unwrap();
+        b.SetStretch(CompositionStretch::Fill).unwrap();
+        v.SetBrush(&b).unwrap();
+        v
+    }
+
+    /// Polish (memory): hand the driver's and D2D's cached allocations back (called while Start is hidden).
+    /// DXGI wants ClearState + Flush before Trim.
+    pub fn trim(&self) {
+        unsafe {
+            self.d3d_ctx.ClearState();
+            self.d3d_ctx.Flush();
+            if let Ok(d3) = self.dxgi.cast::<IDXGIDevice3>() {
+                d3.Trim();
+            }
+            self.d2d.ClearResources(0);
+        }
+        let _ = self.gdev.Trim();
+        self.formats.borrow_mut().clear();
+    }
 
     /// Like `surface` but rasterised `over` times finer (tiles that perspective magnifies stay crisp).
     pub fn surface_at(&self, w: f32, h: f32, over: f32, draw: impl FnOnce(&Painter)) -> CompositionDrawingSurface {
@@ -123,12 +184,17 @@ impl Gfx {
             .gdev
             .CreateDrawingSurface(Size { Width: pw, Height: ph }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)
             .unwrap();
+        self.paint(&s, w, h, pw, ph, draw);
+        s
+    }
+
+    fn paint(&self, s: &CompositionDrawingSurface, w: f32, h: f32, pw: f32, ph: f32, draw: impl FnOnce(&Painter)) {
         unsafe {
             let interop: ICompositionDrawingSurfaceInterop = s.cast().unwrap();
             let mut off = POINT::default();
             let dc: ID2D1DeviceContext = match interop.BeginDraw(None, &mut off) {
                 Ok(dc) => dc,
-                Err(_) => return s,
+                Err(_) => return,
             };
             dc.SetDpi(96.0, 96.0);
             dc.SetUnitMode(D2D1_UNIT_MODE_DIPS);
@@ -143,7 +209,6 @@ impl Gfx {
             draw(&p);
             let _ = interop.EndDraw();
         }
-        s
     }
 
     pub fn container(&self) -> ContainerVisual { self.comp.CreateContainerVisual().unwrap() }
@@ -315,6 +380,8 @@ impl<'a> Painter<'a> {
                 layerOptions: D2D1_LAYER_OPTIONS1_NONE,
             };
             self.dc.PushLayer(&params, None);
+            // polish (memory): release our references (D2D holds its own); leaked masks kept every draw's target alive
+            drop((std::mem::ManuallyDrop::into_inner(params.geometricMask), std::mem::ManuallyDrop::into_inner(params.opacityBrush)));
             let n = 14;
             let br = self.brush(c.a(c.3 / n as f32 * 2.2));
             for i in 0..n {
@@ -341,9 +408,45 @@ impl<'a> Painter<'a> {
         unsafe { self.dc.DrawLine(D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y1 }, b, t, None) }
     }
 
-    pub fn layout(&self, t: &Text, w: f32, h: f32) -> IDWriteTextLayout {
+    pub fn layout(&self, t: &Text, w: f32, h: f32) -> IDWriteTextLayout { self.layout_px(t, self.g.text_px(t.family, t.size), w, h) }
+
+    /// Polish (R2-6c): with Windows text scaling, text in a fixed box grows only as far as the box holds its lines
+    /// (never below its 100% size): no glyph is cut and nothing spills into the next element. At 100% = `layout`.
+    pub fn fit_layout(&self, t: &Text, w: f32, h: f32) -> IDWriteTextLayout {
+        let base = t.size;
+        let full = self.g.text_px(t.family, t.size);
+        if full <= base + 0.01 {
+            return self.layout(t, w, h);
+        }
+        let mut px = full;
+        loop {
+            let probe = self.layout_px(t, px, w, 4000.0);
+            let mut m = DWRITE_TEXT_METRICS::default();
+            unsafe {
+                let _ = probe.GetMetrics(&mut m);
+            }
+            let lines = m.lineCount.max(1) as f32;
+            let need = lines.min(t.lines.max(1) as f32) * (m.height / lines);
+            if need <= h - 0.5 || px <= base {
+                return self.layout_px(t, px, w, h);
+            }
+            px = (px - ((full - base) / 6.0).max(0.25)).max(base);
+        }
+    }
+
+    /// The size (at 100%) a single-line label should use so that, scaled, it is at most `max_w` wide (never smaller
+    /// than its 100% size): rows of measured pills keep fitting their card under text scaling.
+    pub fn fit_size(&self, t: &Text, max_w: f32) -> f32 {
+        let w = self.measure(t);
+        if w <= max_w || self.g.text_scale <= 1.0 {
+            return t.size;
+        }
+        (t.size * max_w / w).max(t.size / self.g.text_scale)
+    }
+
+    pub fn layout_px(&self, t: &Text, px: f32, w: f32, h: f32) -> IDWriteTextLayout {
         unsafe {
-            let f = self.g.format(t.family, t.size, t.weight);
+            let f = self.g.format(t.family, px, t.weight);
             let wide: Vec<u16> = t.s.encode_utf16().collect();
             let l = self.g.dwrite.CreateTextLayout(&wide, &f, w.max(1.0), h.max(1.0)).unwrap();
             let _ = l.SetTextAlignment(match t.align {
@@ -352,7 +455,8 @@ impl<'a> Painter<'a> {
                 Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             });
             if t.line_h > 0.0 {
-                let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, t.line_h, t.line_h * 0.8);
+                let lh = t.line_h * px / t.size.max(0.01);
+                let _ = l.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lh, lh * 0.8);
             }
             let _ = l.SetWordWrapping(if t.lines > 1 { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
             let sign = self.g.dwrite.CreateEllipsisTrimmingSign(&f).ok();
@@ -369,7 +473,7 @@ impl<'a> Painter<'a> {
     }
     /// Draw text in the box; for `lines` > 1 the box height clamps the line count (ellipsis on the last line).
     pub fn text(&self, t: &Text, x: f32, y: f32, w: f32, h: f32) {
-        let l = self.layout(t, w, h);
+        let l = self.fit_layout(t, w, h);
         unsafe {
             self.dc.DrawTextLayout(D2D_POINT_2F { x, y }, &l, &self.brush(t.color), D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
@@ -393,7 +497,7 @@ impl<'a> Painter<'a> {
     }
     /// Draw text vertically centred on `cy`.
     pub fn text_mid(&self, t: &Text, x: f32, cy: f32, w: f32) {
-        let h = t.size * 1.6;
+        let h = self.g.text_px(t.family, t.size) * 1.6;
         let l = self.layout(t, w, h);
         unsafe {
             let mut m = DWRITE_TEXT_METRICS::default();
@@ -463,6 +567,8 @@ impl<'a> Painter<'a> {
                 layerOptions: D2D1_LAYER_OPTIONS1_NONE,
             };
             self.dc.PushLayer(&params, None);
+            // polish (memory): release our references (D2D holds its own); leaked masks kept every draw's target alive
+            drop((std::mem::ManuallyDrop::into_inner(params.geometricMask), std::mem::ManuallyDrop::into_inner(params.opacityBrush)));
             f();
             self.dc.PopLayer();
         }
@@ -482,6 +588,8 @@ impl<'a> Painter<'a> {
                 layerOptions: D2D1_LAYER_OPTIONS1_NONE,
             };
             self.dc.PushLayer(&params, None);
+            // polish (memory): release our references (D2D holds its own); leaked masks kept every draw's target alive
+            drop((std::mem::ManuallyDrop::into_inner(params.geometricMask), std::mem::ManuallyDrop::into_inner(params.opacityBrush)));
             f();
             self.dc.PopLayer();
         }
@@ -546,4 +654,12 @@ pub fn bottom_rounded(s: &ID2D1GeometrySink, x: f32, y: f32, w: f32, h: f32, r: 
         arc(s, x, y + h - r, r, true);
         s.EndFigure(D2D1_FIGURE_END_CLOSED);
     }
+}
+
+/// Windows text scaling (UISettings.TextScaleFactor). QA: HOLO_TEXT_SCALE overrides it (e.g. 1.5).
+pub fn text_scale() -> f32 {
+    if let Some(v) = std::env::var("HOLO_TEXT_SCALE").ok().and_then(|v| v.parse::<f32>().ok()) {
+        return v.clamp(1.0, 2.25);
+    }
+    windows::UI::ViewManagement::UISettings::new().and_then(|u| u.TextScaleFactor()).map(|f| f as f32).unwrap_or(1.0).clamp(1.0, 2.25)
 }

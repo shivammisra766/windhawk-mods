@@ -21,9 +21,20 @@ use super::scene::{Scene, BW};
 use crate::sys;
 use crate::sys::phone::{CallState, Link, PhoneHub};
 
+/// Polish (R2-6c): the App a `uia` step lends to the window procedure while a UIA client walks it.
+static QA_APP: std::sync::atomic::AtomicPtr<app::App> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
 unsafe extern "system" fn qa_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if m == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
+    }
+    if m == WM_GETOBJECT || m == super::a11y::WM_A11Y {
+        let p = QA_APP.load(std::sync::atomic::Ordering::SeqCst);
+        if !p.is_null() {
+            if let Some(r) = (*p).qa_dispatch(h, m, w, l) {
+                return r;
+            }
+        }
     }
     DefWindowProcW(h, m, w, l)
 }
@@ -41,7 +52,7 @@ pub fn ws(tag: &str) {
         use windows::Win32::System::ProcessStatus::*;
         let mut pmc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
         let _ = GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut pmc, pmc.cb);
-        eprintln!("mem {tag}: ws {:.1} MB, private {:.1} MB", pmc.WorkingSetSize as f64 / 1048576.0, pmc.PagefileUsage as f64 / 1048576.0);
+        eprintln!("mem {tag}: ws {:.1} MB, private {:.1} MB, gpu {:.1} MB", pmc.WorkingSetSize as f64 / 1048576.0, pmc.PagefileUsage as f64 / 1048576.0, gpu_mb());
     }
 }
 
@@ -58,6 +69,7 @@ pub fn main(args: &[String]) -> i32 {
         .unwrap_or((1536, 864));
     let r = match arg(args, "--qa-keys", 1) {
         Some(script) => keys(&script, &out, w, h, args),
+        None if super::float::qa::handles(&state) => super::float::qa::shoot(&state, &out, w, h, args), // round 2
         None => shoot(&state, &out, w, h, args),
     };
     match r {
@@ -72,7 +84,7 @@ pub fn main(args: &[String]) -> i32 {
     }
 }
 
-fn setup(state: &str, w: i32, h: i32, args: &[String]) -> Result<(host::Host, Scene, PhoneHub), String> {
+pub(super) fn setup(state: &str, w: i32, h: i32, args: &[String]) -> Result<(host::Host, Scene, PhoneHub), String> {
     let now = app::now_ms();
     // phone source
     let (hub, sample) = if let Some(dir) = arg(args, "--qa-pctracker", 1) {
@@ -115,6 +127,27 @@ fn setup(state: &str, w: i32, h: i32, args: &[String]) -> Result<(host::Host, Sc
                 model.phone.caller = "Amma".into();
             }
             model.phone.call_started_ms = Some(now - 83_000);
+        }
+        "call-dismissed" => {
+            // call guard: the user pressed End, the phone (missing its idle event) still reports the same live call
+            model.phone.call = CallState::Active;
+            model.phone.caller = "Amma".into();
+            model.phone.call_started_ms = Some(now - 83_000);
+            model.guard_report(now - 5_000);
+            model.hide_call();
+            model.phone.call = CallState::Active;
+            model.phone.caller = "Amma".into();
+            model.phone.call_started_ms = Some(now - 83_000);
+            model.guard_report(now);
+        }
+        "call-unknown" => {
+            // call guard: live, no caller name, no status change for > 2 min while the link keeps updating
+            model.phone.link = Link::Connected;
+            model.phone.call = CallState::Active;
+            model.phone.caller.clear();
+            model.phone.call_started_ms = Some(now - 200_000);
+            model.guard_report(now - 130_000);
+            model.guard_tick(now);
         }
         "dnd-on" => model.phone.dnd = true,
         "offline" => model.phone.link = Link::Offline,
@@ -219,6 +252,22 @@ fn keys(script: &str, out: &str, w: i32, h: i32, args: &[String]) -> Result<(), 
                     a.qa_message(WM_RBUTTONUP, 0, l);
                 }
             }
+            // polish (R2-6b): pointer drags and held modifiers
+            "down" if xy.len() == 2 => {
+                let l = lp(&a, xy[0], xy[1]);
+                a.qa_message(WM_MOUSEMOVE, 0, l);
+                a.qa_message(WM_LBUTTONDOWN, 1, l);
+            }
+            "move" if xy.len() == 2 => {
+                let l = lp(&a, xy[0], xy[1]);
+                a.qa_message(WM_MOUSEMOVE, 1, l);
+            }
+            "up" if xy.len() == 2 => {
+                let l = lp(&a, xy[0], xy[1]);
+                a.qa_message(WM_LBUTTONUP, 0, l);
+            }
+            "mods" => a.qa_mods = arg.parse().unwrap_or(0),
+            "uia" => uia_probe(&mut a, hwnd, arg),
             "hover" if xy.len() == 2 => {
                 let l = lp(&a, xy[0], xy[1]);
                 a.qa_message(WM_MOUSEMOVE, 0, l);
@@ -295,6 +344,45 @@ fn shoot(state: &str, out: &str, w: i32, h: i32, args: &[String]) -> Result<(), 
                 sc.set_hover(Some(t));
             }
         }
+        "tip" => {
+            // polish (R2-6c): the Power button's tooltip
+            sc.set_hover(Some(Target::Power));
+            sc.show_tip("Power", &Target::Power);
+        }
+        "drag-pin" | "drag-lib" => {
+            // polish (R2-6b): a lifted tile over pinned slot 2, the neighbours making room
+            let src = if state == "drag-pin" {
+                pin_cell(&sc, 0)
+            } else {
+                let y = sc.lay.lib_y;
+                sc.scroll_to(y, true);
+                sc.lay.rows.iter().enumerate().find_map(|(ri, r)| {
+                    if r.kind != super::wings::RowKind::Lib || !super::wings::row_live(r.pos, sc.ty) {
+                        return None;
+                    }
+                    let ci = r.cells.iter().position(|c| matches!(c.kind, super::wings::CellKind::App(i) if !sc.m.is_pinned(i)))?;
+                    Some(Target::Tile(ri, ci))
+                })
+            };
+            if let Some(t) = src {
+                let (x0, y0) = sc.center_of(&t).unwrap();
+                sc.set_focus(None, false);
+                sc.drag_begin(&t, x0, y0);
+                for _ in 0..60 {
+                    sc.step(16.7); // a library drag rolls the favourites back in first
+                }
+                let (x1, y1) = pin_cell(&sc, 2).and_then(|t| sc.center_of(&t)).unwrap_or((x0, y0));
+                for i in 1..=12 {
+                    let f = i as f32 / 12.0;
+                    sc.drag_move(x0 + (x1 + 30.0 - x0) * f, y0 + (y1 + 20.0 - y0) * f);
+                    sc.step(16.7);
+                }
+                for _ in 0..60 {
+                    sc.step(16.7);
+                }
+                println!("drag: to {:?} order {:?}", sc.drag.as_ref().and_then(|d| d.to), sc.drag_order().map(|o| o.iter().filter_map(|id| sc.m.by_id(id)).map(|i| sc.m.apps[i].name.clone()).collect::<Vec<_>>()));
+            }
+        }
         "menu" => {
             if let Some(t) = first.clone() {
                 let (x, y) = sc.center_of(&t).unwrap_or((300.0, 300.0));
@@ -341,6 +429,9 @@ fn shoot(state: &str, out: &str, w: i32, h: i32, args: &[String]) -> Result<(), 
         }
         println!("probe: {} targets, {} mismatches; outside (5,5) -> {:?}; shape (100,40) -> {:?}", all.len(), bad, sc.hit(5.0, 760.0), sc.hit(100.0, 40.0));
     }
+    if state == "mem" {
+        mem_report(&mut sc);
+    }
     if state == "morph-mid" {
         sc.entrance_at(150.0);
     } else if state == "pointer-open" {
@@ -359,4 +450,142 @@ fn shoot(state: &str, out: &str, w: i32, h: i32, args: &[String]) -> Result<(), 
         let _ = DestroyWindow(host.hwnd);
     }
     Ok(())
+}
+
+fn private_mb() -> (f64, f64) {
+    unsafe {
+        use windows::Win32::System::ProcessStatus::*;
+        let mut pmc = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        let _ = GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut pmc, pmc.cb);
+        (pmc.WorkingSetSize as f64 / 1048576.0, pmc.PagefileUsage as f64 / 1048576.0)
+    }
+}
+
+/// Polish (memory): `--qa-shot mem out.png` = open state, a burst of use (hover, scroll, face redraws), the hide path
+/// (trims). The QA backdrop sprite is dropped so the numbers match the real app's. HOLO_MEM_OP=face|rail|console|island|scroll|none.
+fn mem_report(sc: &mut Scene) {
+    let _ = sc.root.Children().unwrap().RemoveAll();
+    sc.root.Children().unwrap().InsertAtTop(&sc.bloom).unwrap();
+    capture::pump(200);
+    let p = |tag: &str| {
+        let (ws, pv) = private_mb();
+        println!("mem {tag:>8}: working set {ws:6.1} MB, private {pv:6.1} MB, gpu {:5.1} MB", gpu_mb());
+    };
+    p("open");
+    let all = sc.focusables();
+    let op = std::env::var("HOLO_MEM_OP").unwrap_or_default();
+    for round in 0..6 {
+        match op.as_str() {
+            "face" => (0..40).for_each(|_| sc.redraw_face()),
+            "rail" => (0..40).for_each(|_| sc.redraw_rail(true)),
+            "console" => (0..40).for_each(|_| sc.redraw_console()),
+            "island" => (0..40).for_each(|_| sc.redraw_island()),
+            "scroll" => (0..40).for_each(|i| sc.scroll_to(i as f32 * 25.0, true)),
+            "none" => {}
+            _ => {
+                for t in all.iter().take(40) {
+                    sc.set_hover(Some(t.clone()));
+                }
+                sc.scroll_to(if round % 2 == 0 { 900.0 } else { 0.0 }, true);
+                sc.redraw_all();
+            }
+        }
+        capture::pump(30);
+    }
+    sc.set_hover(None);
+    p("used");
+    // the app's hide path: trim right away, and again once the compositor committed the last frame (T_TRIM)
+    sc.release_hidden();
+    capture::pump(300);
+    sc.release_hidden();
+    capture::pump(300);
+    p("hidden");
+}
+
+/// This process's GPU memory use (adapter 0, local segment = shared system memory on an iGPU).
+pub fn gpu_mb() -> f64 {
+    unsafe {
+        use windows::Win32::Graphics::Dxgi::*;
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return 0.0 };
+        let Ok(ad) = f.EnumAdapters1(0) else { return 0.0 };
+        let Ok(ad) = ad.cast::<IDXGIAdapter3>() else { return 0.0 };
+        let mut a = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let _ = ad.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut a);
+        a.CurrentUsage as f64 / 1048576.0
+    }
+}
+
+/// The drum cell showing pinned app number `j`.
+fn pin_cell(sc: &Scene, j: usize) -> Option<Target> {
+    let id = sc.m.pinned.get(j)?;
+    let a = sc.m.by_id(id)?;
+    sc.lay.rows.iter().enumerate().find_map(|(ri, r)| {
+        if r.kind != super::wings::RowKind::Pin {
+            return None;
+        }
+        r.cells.iter().position(|c| c.kind == super::wings::CellKind::App(a)).map(|ci| Target::Tile(ri, ci))
+    })
+}
+
+/// Polish (R2-6c): `uia[:<automation id>]` = a real UI Automation client (another thread) walks the window: prints
+/// the root, the element count, every element (role, name, bounds) and invokes `<automation id>` (default rail:S).
+fn uia_probe(a: &mut app::App, hwnd: HWND, invoke: &str) {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Accessibility::*;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    a.a11y_sync(hwnd);
+    QA_APP.store(a as *mut app::App, std::sync::atomic::Ordering::SeqCst);
+    let h = hwnd.0 as isize;
+    let target = if invoke.is_empty() { "rail:S".to_string() } else { invoke.to_string() };
+    let th = std::thread::spawn(move || -> Result<Vec<String>, String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let ua: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
+            let root = ua.ElementFromHandle(HWND(h as _)).map_err(|e| e.to_string())?;
+            let mut out = vec![format!("root {:?}", root.CurrentName().map(|b| b.to_string()).unwrap_or_default())];
+            let kids = root.FindAll(TreeScope_Children, &ua.CreateTrueCondition().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let n = kids.Length().unwrap_or(0);
+            let mut named = 0;
+            let mut sized = 0;
+            for i in 0..n {
+                let e = kids.GetElement(i).map_err(|e| e.to_string())?;
+                let name = e.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                let id = e.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+                let ct = e.CurrentControlType().map(|c| c.0).unwrap_or(0);
+                let r = e.CurrentBoundingRectangle().unwrap_or_default();
+                let off = e.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+                if !name.is_empty() {
+                    named += 1;
+                }
+                if r.right > r.left && r.bottom > r.top {
+                    sized += 1;
+                }
+                let role = match ct { 50000 => "button", 50007 => "listitem", 50019 => "tab", 50011 => "menuitem", 50004 => "edit", _ => "?" };
+                out.push(format!("  {role:9} {name:?} [{id}] {},{} {}x{}{}", r.left, r.top, r.right - r.left, r.bottom - r.top, if off { " offscreen" } else { "" }));
+                if id == target {
+                    if let Ok(ip) = e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                        out.push(format!("  -> invoke {id}: {:?}", ip.Invoke().map_err(|e| e.message())));
+                    }
+                }
+            }
+            out.insert(1, format!("elements {n}, named {named}, with bounds {sized}"));
+            Ok(out)
+        }
+    });
+    while !th.is_finished() {
+        capture::pump(5);
+    }
+    capture::pump(50); // the posted WM_A11Y
+    QA_APP.store(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+    match th.join() {
+        Ok(Ok(lines)) => {
+            for l in lines {
+                println!("uia: {l}");
+            }
+        }
+        Ok(Err(e)) => println!("uia: client failed: {e}"),
+        Err(_) => println!("uia: client panicked"),
+    }
 }

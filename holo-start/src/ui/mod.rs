@@ -1,6 +1,10 @@
 //! UI (owned by the UI builder): window, Composition scene, input, QA screenshots.
+mod a11y;
+mod access;
 mod app;
 mod capture;
+mod drag;
+mod float;
 mod gfx;
 mod host;
 mod math;
